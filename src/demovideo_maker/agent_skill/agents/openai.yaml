@@ -1,0 +1,4 @@
+interface:
+  display_name: "Demo Video Maker"
+  short_description: "Create demo videos with editable local stage reviews"
+  default_prompt: "Use $demo-video-maker to create a demo video for this project."

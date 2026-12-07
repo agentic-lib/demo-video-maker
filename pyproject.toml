@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "demovideo-maker"
+version = "0.5.0"
+description = "CLI-first demo video workflows for your own agent, with an editable local workbench."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+demovideo = "demovideo_maker.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+demovideo_maker = ["web/*", "mcp_ui/*", "guidance/*.md", "*.mjs", "agent_skill/SKILL.md", "agent_skill/SKILL_MCP_APPS.md", "agent_skill/agents/*.yaml"]
