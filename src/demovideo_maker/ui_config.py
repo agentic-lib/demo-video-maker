@@ -95,6 +95,11 @@ def normalize_csp_domains(values):
     return result
 
 
+def _python_executable():
+    # Resolving a POSIX venv symlink would launch the base Python without the wheel.
+    return Path(sys.executable).absolute()
+
+
 def mcp_server_config(core, *, csp_local_origin=False, csp_resource_domains=None, csp_connect_domains=None):
     args = ["-m", "demovideo_maker", "--data-dir", str(core.root), "mcp", "serve"]
     if csp_local_origin:
@@ -106,7 +111,7 @@ def mcp_server_config(core, *, csp_local_origin=False, csp_resource_domains=None
     if connect_domains:
         args.extend(["--csp-connect-domains", ",".join(connect_domains)])
     return {
-        "command": str(Path(sys.executable).resolve()),
+        "command": str(_python_executable()),
         "args": args,
     }
 
@@ -160,7 +165,7 @@ def _detect_git_info(repo_root):
 
 
 def _resolve_cli_executable():
-    py = Path(sys.executable).resolve()
+    py = _python_executable()
     names = ("demovideo.exe", "demovideo") if os.name == "nt" else ("demovideo",)
     for name in names:
         candidate = py.parent / name
@@ -173,7 +178,7 @@ def _resolve_cli_executable():
 
 
 def _installed_environment_info(core=None):
-    py = str(Path(sys.executable).resolve())
+    py = str(_python_executable())
     cli_path = _resolve_cli_executable()
     data_dir = str(core.root) if core is not None else str((Path.home() / ".demovideo-maker").resolve())
     repo_root = _detect_repo_root()
