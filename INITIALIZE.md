@@ -1,60 +1,82 @@
-# 初始化与升级 DemoVideoMaker
+# 初始化与手动升级 DemoVideoMaker
 
-按以下 4 步直接完成 DemoVideoMaker 的安装或手动升级（本清单自包含，安装阶段无需额外通读仓库文档）。
+只需本清单、Python 3.11+（含 venv、pip）和网络。只安装 GitHub 最新正式 Release 的 wheel；
+不使用 Git、源码压缩包、仓库脚本或本地构建。任一步失败立即停止并报告原因，不回退、不自动升级。
+不创建项目、不录制或发布、不删除旧安装或数据、不改无关配置。
 
-> **版本与安全边界**：DemoVideoMaker 通过 GitHub Release Tag（`v*`）分发稳定版，**不做后台自动升级**；仅修改 DemoVideoMaker 自身目录与配置，不修改无关配置、不创建项目、不录制或发布、不删除已有数据。
+## 1. 下载、校验并安装 CLI
 
-## 1. 检出最新正式版 Release Tag
+将下段原样保存到临时目录的 `install.py`，在该目录运行 **Windows** `python -I install.py`
+或 **macOS/Linux** `python3 -I install.py`。如需指定原数据目录，在命令末尾追加其绝对路径（加引号）。
+使用系统 Python，不要使用旧安装中的解释器。GitHub API 的附件 `digest` 必须与下载内容匹配。
 
-- **远程安装/升级**（持久化目录默认 `~/.demovideo-maker/repo`，Windows 为 `%USERPROFILE%\.demovideo-maker\repo`）：
-  - 目录不存在：`git clone https://github.com/agentic-lib/demo-video-maker.git <repo-dir>`
-  - 目录已存在：进入 `<repo-dir>` 执行 `git fetch --tags --prune`
-  - 查最新正式版 Tag 并分离检出（**不要直接停留在 `main`**）：
-    - Windows PowerShell：`$TAG = git tag -l "v*" --sort=-v:refname | Select-Object -First 1; git checkout --detach $TAG`
-    - macOS / Linux：`TAG=$(git tag -l "v*" --sort=-v:refname | head -n 1) && git checkout --detach "$TAG"`
-  - 若尚无任何 `v*` Tag，明确告知用户，仅在用户确认后才使用 `main` 或指定引用。
-- **本地仓库安装**：以本文件所在目录为 `<repo-dir>`；正式安装/升级同样优先检出最新 `v*` Tag，仅在用户明确指示调试当前分支时保留工作树。
+```python
+import hashlib, json, os, re, subprocess, sys, tempfile, venv
+from pathlib import Path
+from urllib.request import urlopen
 
-## 2. 运行 Bootstrap 安装包与必要能力
+if sys.version_info < (3, 11):
+    sys.exit("Python 3.11+ required")
+root = Path(sys.argv[1] if len(sys.argv) > 1 else "~/.demovideo-maker").expanduser().resolve()
+repo = "agentic-lib/demo-video-maker"
+with urlopen(f"https://api.github.com/repos/{repo}/releases/latest", timeout=30) as response:
+    release = json.load(response)
+tag = release["tag_name"]
+if release["draft"] or release["prerelease"] or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+    sys.exit(f"Not a stable release: {tag}")
+name = f"demovideo_maker-{tag[1:]}-py3-none-any.whl"
+assets = [a for a in release["assets"] if a["name"] == name and a["state"] == "uploaded"]
+if len(assets) != 1 or not re.fullmatch("sha256:[0-9a-f]{64}", assets[0].get("digest") or ""):
+    sys.exit(f"{tag}: missing unique {name} or SHA-256 digest; installation unchanged")
+with urlopen(f"https://github.com/{repo}/releases/download/{tag}/{name}", timeout=60) as response:
+    payload = response.read()
+digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+if digest != assets[0]["digest"]:
+    sys.exit(f"{name}: SHA-256 mismatch; installation unchanged")
+env = root / "runtime" / tag
+windows = os.name == "nt"
+bin_dir = env / ("Scripts" if windows else "bin")
+python = bin_dir / ("python.exe" if windows else "python")
+with tempfile.TemporaryDirectory() as tmp:
+    wheel = Path(tmp) / name
+    wheel.write_bytes(payload)
+    if not python.is_file():
+        venv.create(env, with_pip=True, symlinks=not windows)
+    subprocess.run([python, "-I", "-m", "pip", "--isolated", "install", "--no-index",
+                    "--no-deps", "--only-binary=:all:", str(wheel)], check=True)
+cli = bin_dir / ("demovideo.exe" if windows else "demovideo")
+print(tag, digest, "CLI:", cli, "Data:", root)
+```
 
-正式数据目录统一为 `~/.demovideo-maker`（Windows 为 `%USERPROFILE%\.demovideo-maker`）。默认安装 `capture`、`media`、`tts`；若本机已有 Edge/Chrome，会自动复用并跳过 ~330MB Playwright Chromium 下载（支持 MCP Apps 的宿主用 `mcp-apps`，否则用 `web`）：
+## 2. 初始化能力
 
-- Windows PowerShell：
-  ```powershell
-  .\bootstrap.ps1 -DataDir "$env:USERPROFILE\.demovideo-maker" -Ui mcp-apps -Client auto
-  ```
-- macOS / Linux：
-  ```sh
-  sh bootstrap.sh --data-dir "$HOME/.demovideo-maker" --ui mcp-apps --client auto
-  ```
+以下 `<demovideo>` 和 `<data-dir>` 用输出的 CLI 和数据目录绝对路径替换（有空格时加引号，PowerShell 用 `&` 调用）。
+升级沿用原数据目录（默认 `~/.demovideo-maker`，Windows 为 `%USERPROFILE%\.demovideo-maker`），
+保留项目、偏好、`tools/python` 和旧 `repo/.venv`。沿用已有 UI 和客户端；首次安装支持 MCP Apps 选 `mcp-apps`，否则选 `web`。
 
-记下 `.venv` 中的 CLI 完整路径（Windows：`<repo-dir>\.venv\Scripts\demovideo.exe`；macOS/Linux：`<repo-dir>/.venv/bin/demovideo`）。
+```text
+<demovideo> --data-dir <data-dir> init --client auto --ui <mcp-apps|web> --install capture media tts
+```
 
-## 3. 确定性安装/更新 Skill 与 MCP 配置
+能力包另从 Python 包索引下载，自动复用可用的 Edge/Chrome，否则下载 Playwright Chromium。缺少系统库时提示用户处理，不自动提权。
 
-1. **安装/更新持久化 Skill**（自动备份旧目录并在 `SKILL.md` 顶部写入 CLI 完整路径、数据目录和版本信息）：
-   ```sh
-   <demovideo> --data-dir <data-dir> skill install --to <宿主Skills目录> --ui <mcp-apps|web> --update
-   ```
-   - 保持自动匹配启用，不要把 Skill 内容复制到其他全局系统提示词中。
+## 3. 更新宿主注册
 
-2. **注册/更新 MCP Server（仅 MCP Apps 宿主）**：
-   ```sh
-   <demovideo> --data-dir <data-dir> mcp install --client <codex|copilot|vscode> [CSP参数]
-   ```
-   - 该命令会自动备份原配置并幂等写入 `demovideo-maker` 条目（保留其他无关配置）；如需自定义文件位置可加 `--config-path <path>`。
-   - **CSP 参数**（将当前宿主策略允许的全部通道一并配入，卡片内置自动回退）：
-     - 允许本地回环与 `blob:`/`data:`：`--csp-local-origin --csp-resource-domains blob:,data:`
-     - 仅允许 `blob:`/`data:`：`--csp-resource-domains blob:,data:`
-     - 宿主拒绝在 `ui.csp` 声明上述项：省略所有 `--csp-*` 参数。
+1. `<demovideo> --data-dir <data-dir> skill install --to <宿主Skills父目录> --ui <mcp-apps|web> --update`
+   自动备份旧 Skill，写入新 CLI 路径、数据目录和版本。保持自动匹配，不复制到全局提示词。
+2. 仅 MCP Apps：`<demovideo> --data-dir <data-dir> mcp install --client <codex|copilot|vscode> [--config-path <path>] [CSP参数]`
+   自动备份并更新 `demovideo-maker` 条目。对原先注册的每个目标沿用配置路径及宿主允许的 CSP：
+   允许回环与 `blob:`/`data:` 用 `--csp-local-origin --csp-resource-domains blob:,data:`；
+   仅允许后两者用 `--csp-resource-domains blob:,data:`；不允许声明则省略。
 
-## 4. 诊断检查与重启收口
+## 4. 检查并重启
 
-1. 运行诊断与握手自检命令：
-   - `<demovideo> --data-dir <data-dir> doctor`
-   - `<demovideo> --data-dir <data-dir> preferences show`
-   - `<demovideo> --data-dir <data-dir> mcp check --client <codex|copilot|vscode>`（MCP Apps 宿主，验证实际配置可拉起并完成 `initialize` / `tools/list` / `resources/read` 握手）
-2. 向用户汇报：实际安装的 **Release Tag / commit**、**CLI 完整路径**、**数据目录**、**Skill 路径**、**MCP 配置路径与 CSP 参数**、**可用浏览器（`available_browsers`）与能力状态（`capture`/`media`/`tts`）**。
-3. 明确提示用户：**请重启客户端（或重载 `demovideo-maker` MCP Server）**使新版配置、Skill 与 MCP 工具生效；后续需要升级时再次发送安装/升级指令手动升级并重启客户端即可。
+```text
+<demovideo> --data-dir <data-dir> doctor
+<demovideo> --data-dir <data-dir> preferences show
+<demovideo> --data-dir <data-dir> mcp check --client <codex|copilot|vscode> [--config-path <path>]
+```
 
-
+最后一条仅针对已注册的 MCP 目标，使用相同配置路径，确认新解释器完成 `initialize`、`tools/list`、`resources/read`。
+汇报 Release Tag、SHA-256、CLI、数据目录、Skill、MCP 配置路径与 CSP、`available_browsers` 和三项能力状态；
+提示用户**重启客户端或重载 MCP Server**。下次手动升级重复本清单。

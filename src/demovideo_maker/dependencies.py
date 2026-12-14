@@ -116,7 +116,7 @@ def install(core, capabilities, *, download_chromium=False):
     if "tts" in capabilities:
         packages.append("edge-tts>=6.1,<8")
     if packages:
-        command = [str(interpreter), "-m", "pip", "install", *packages]
+        command = [str(interpreter), "-m", "pip", "install", "--only-binary=:all:", *packages]
         print("Installing: " + " ".join(command), file=sys.stderr)
         code = subprocess.call(command, stdout=sys.stderr, stderr=sys.stderr)
         require(code == 0, "INSTALL_FAILED", "Dependency installer failed. Re-run doctor for details.", {"command": command, "exit_code": code})

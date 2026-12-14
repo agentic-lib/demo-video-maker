@@ -59,7 +59,18 @@ localStorage、IndexedDB 和 sessionStorage。站点自身的登录过期仍可�
 用户完成登录后，Agent 用同一浏览器会话复查，再报告 ready。CLI 不自行登录，也不会
 将独立录制浏览器错误地当作已有登录会话。缺少可控可见浏览器时应报告能力缺口。
 
-## 快速开始
+## 快速开始：安装或升级
+
+把以下指令发给支持终端的 Agent：
+
+```text
+请严格按 https://github.com/agentic-lib/demo-video-maker/blob/main/INITIALIZE.md 安装或升级 DemoVideoMaker，校验最新正式 Release 的 wheel，安装完整能力并更新 Skill/MCP，汇报版本和重启说明。
+```
+
+[INITIALIZE.md](INITIALIZE.md) 是唯一安装入口。分发仓库只需保留此文件及 Release 附件；
+用户不需要 Git、源码或构建工具。仅手动升级，升级后重启客户端或重载 MCP。
+
+## 源码开发（非用户安装流程）
 
 需要 Python 3.11+。业务核心与 Web 不依赖第三方 Python 包。
 
@@ -94,25 +105,22 @@ demovideo install --capability capture --capability media --capability tts
 可选依赖安装在数据目录 tools/python 中；Chromium 使用 Playwright 管理的浏览器缓存。
 不配置任何模型 API Key，不读取或接管宿主 Agent 的凭据。
 
-## 让 Agent 使用与分发安装
+## 维护者发布（仅在源码仓库执行）
 
-DemoVideoMaker 采用 **GitHub 仓库 + 固定 `INITIALIZE.md` 链接 + Release Tag 隔离 + 手动升级重启** 分发方式：
+1. 从干净的源码提交构建。同步 `pyproject.toml`、`src/demovideo_maker/__init__.py` 与正式标签 `vX.Y.Z`。
+   在独立 Python 3.13 环境运行以下命令（替换版本号）。脚本固定构建时间和 setuptools，逐文件核对包内模块及资源，不发布。
+   ```shell
+   python -m pip install build==1.5.0
+   python scripts/build_release.py vX.Y.Z
+   python tests/test_release.py dist/demovideo_maker-X.Y.Z-py3-none-any.whl
+   ```
+2. 将该 wheel 原名上传到 `agentic-lib/demo-video-maker` 同名标签的草稿 Release。
+   核对 GitHub 附件的 `digest` 与脚本输出的 `sha256:…` 完全一致，记录源码提交及摘要，再发布为最新正式版（非预发布）。
+   不上传源码包，不替换已发布版本的附件。摘要校验依赖 GitHub 的发布权限与 HTTPS，并非独立签名。
+3. **首次切换**：`v0.6.0` 没有附件，先准备并发布下一正式版及 wheel，再切换公开的 `INITIALIZE.md`；
+   否则安装会按设计停止。将来源码迁走也继续向同一分发仓库上传附件。
 
-### 外部用户一句话安装 / 升级 Prompt
-
-外部用户可直接复制下面这句话发给任意支持终端与工具调用的 Agent 客户端：
-
-```text
-请读取并严格按 https://github.com/agentic-lib/demo-video-maker/blob/main/INITIALIZE.md 完成 DemoVideoMaker 的安装或升级（检出最新正式版 Release Tag，安装完整能力与持久化 Skill/MCP 配置），完成后汇总安装版本与需要重启客户端的说明。
-```
-
-如果是已在本地克隆的仓库，也可以直接把根目录的 [INITIALIZE.md](INITIALIZE.md) 发给目标 Agent 并说“按此文件完成初始化”。该文件支持首次安装与手动升级，仅负责初始化；制作流程以安装后的 Skill 为准。
-
-### 维护者发布与用户升级流程
-
-1. 日常开发 PR 正常合入 `main` 分支，不会直接影响按 Release Tag 安装的普通用户。
-2. 阶段性验证通过后，维护者打语义化正式版本标签并发布 GitHub Release（例如 `git tag v0.2.0 && git push origin v0.2.0`）。
-3. DemoVideoMaker **不做后台自动升级**；需要升级时，用户再次发送上述安装/升级 Prompt，由 Agent 手动 `git fetch --tags` 检出最新 `v*` Release Tag、更新 Skill/依赖，最后**重启客户端（或重载 `demovideo-maker` MCP Server）**使新版生效。
+### 开发环境手动加载 Skill
 
 ```shell
 demovideo skill path
