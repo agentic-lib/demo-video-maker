@@ -26,6 +26,7 @@ def parser():
     top = p.add_subparsers(dest="command", required=True)
     init = top.add_parser("init", help="Create storage, diagnose dependencies, optionally install selected capabilities.")
     init.add_argument("--install", nargs="+", choices=["capture", "media", "render", "tts"])
+    init.add_argument("--download-chromium", action="store_true", help="Force downloading Playwright bundled Chromium even if system Edge/Chrome is available.")
     init.add_argument("--client", choices=["auto", "codex", "copilot", "manual"], default="auto")
     init.add_argument("--ui", choices=["web", "mcp-apps"], help="Preferred review UI mode (web or mcp-apps).")
     top.add_parser("doctor")
@@ -47,6 +48,7 @@ def parser():
     setup_client.add_argument("--type", choices=["auto", "codex", "copilot", "manual"], default="auto")
     install = top.add_parser("install")
     install.add_argument("--capability", action="append", required=True, choices=["capture", "media", "render", "tts"])
+    install.add_argument("--download-chromium", action="store_true", help="Force downloading Playwright bundled Chromium even if system Edge/Chrome is available.")
     skill = top.add_parser("skill")
     sk = skill.add_subparsers(dest="action", required=True)
     sp = sk.add_parser("path")
@@ -54,6 +56,7 @@ def parser():
     si = sk.add_parser("install")
     si.add_argument("--to", required=True, help="Explicit parent directory for a demo-video-maker skill folder.")
     si.add_argument("--ui", choices=["web", "mcp-apps"], help="Install Skill configured for web or mcp-apps UI mode.")
+    si.add_argument("--update", action="store_true", help="Backup and update an existing demo-video-maker skill folder.")
     project = top.add_parser("project").add_subparsers(dest="action", required=True)
     create = project.add_parser("create")
     create.add_argument("--name", required=True)
@@ -165,8 +168,13 @@ def parser():
     for mcp_action, mcp_help in (
         ("serve", "Run the stdio MCP Apps server backed by Core."),
         ("config", "Output MCP server registration config for the current environment."),
+        ("install", "Idempotently register or update demovideo-maker in a host client's MCP config."),
     ):
         mp = mcp.add_parser(mcp_action, help=mcp_help)
+        if mcp_action == "install":
+            mp.add_argument("--client", required=True, choices=["codex", "copilot", "vscode"],
+                            help="Target host client MCP config format.")
+            mp.add_argument("--config-path", help="Explicit config file path (defaults to the client's standard user config path).")
         mp.add_argument(
             "--csp-local-origin",
             action="store_true",
@@ -184,6 +192,11 @@ def parser():
             default=[],
             help="Comma-separated or repeatable origin entries to add to ui.csp.connectDomains.",
         )
+    mcp_check = mcp.add_parser("check", help="Run a real stdio JSON-RPC handshake smoke test against the registered MCP server.")
+    mcp_check.add_argument("--client", choices=["codex", "copilot", "vscode"],
+                           help="Read the registered demovideo-maker entry from this client's MCP config.")
+    mcp_check.add_argument("--config-path", help="Explicit client MCP config file path to check.")
+    mcp_check.add_argument("--timeout", type=float, default=15.0, help="Handshake timeout in seconds (default: 15).")
     return p
 
 
@@ -195,7 +208,7 @@ def dispatch(a):
         from .hosts import HostService
         from .ui_config import set_ui_mode, ui_status
         caps = getattr(a, "install", None) if cmd == "init" else getattr(a, "capability", None)
-        report = install(core, caps) if caps else doctor(core)
+        report = install(core, caps, download_chromium=bool(getattr(a, "download_chromium", False))) if caps else doctor(core)
         hosts = HostService(core)
         report["client"] = hosts.initialize(a.client) if cmd == "init" else hosts.status()
         if cmd == "init" and getattr(a, "ui", None):
@@ -236,7 +249,7 @@ def dispatch(a):
         ui_mode = getattr(a, "ui", None) or get_ui_mode(core)
         if action == "path":
             return {"path": str(skill_source_file(ui_mode)), "ui_mode": ui_mode}
-        return install_skill(a.to, ui_mode=ui_mode)
+        return install_skill(a.to, ui_mode=ui_mode, core=core, update=bool(getattr(a, "update", False)))
     if cmd == "project":
         if action == "create":
             from .preferences import get_preferences
@@ -332,6 +345,24 @@ def dispatch(a):
                 csp_connect_domains=a.csp_connect_domains,
             )
             return None
+        if action == "install":
+            from .ui_config import install_mcp_config
+            return install_mcp_config(
+                core,
+                a.client,
+                config_path=a.config_path,
+                csp_local_origin=a.csp_local_origin,
+                csp_resource_domains=a.csp_resource_domains,
+                csp_connect_domains=a.csp_connect_domains,
+            )
+        if action == "check":
+            from .ui_config import check_mcp_server
+            return check_mcp_server(
+                core,
+                client=a.client,
+                config_path=a.config_path,
+                timeout=a.timeout,
+            )
         from .ui_config import mcp_server_config
         return {
             "name": "demovideo-maker",

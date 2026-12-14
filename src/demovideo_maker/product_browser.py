@@ -6,17 +6,73 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
 from urllib.parse import urlsplit
 import urllib.request
 from contextlib import contextmanager
 
-from .dependencies import tool_python
+from .dependencies import detect_available_browsers, tool_python
 from .errors import require
 
 VALID_BROWSERS = ("chromium", "msedge", "chrome")
 
 _children = {}
+
+
+def _find_playwright_chromium_cache():
+    env_dir = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    candidates = []
+    if env_dir and env_dir != "0":
+        candidates.append(Path(env_dir))
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidates.append(Path(local_app) / "ms-playwright")
+    elif sys.platform == "darwin":
+        candidates.append(Path.home() / "Library" / "Caches" / "ms-playwright")
+    else:
+        candidates.append(Path.home() / ".cache" / "ms-playwright")
+    for base in candidates:
+        if not base.is_dir():
+            continue
+        try:
+            for entry in base.iterdir():
+                if entry.is_dir() and entry.name.startswith("chromium-"):
+                    for exe in (
+                        entry / "chrome-win" / "chrome.exe",
+                        entry / "chrome-win64" / "chrome.exe",
+                        entry / "chrome-mac" / "Chromium.app" / "Contents" / "MacOS" / "Chromium",
+                        entry / "chrome-linux" / "chrome",
+                    ):
+                        if exe.is_file():
+                            return str(exe)
+        except OSError:
+            continue
+    return None
+
+
+def _default_browser(core):
+    cached = None
+    deps_file = core.root / "dependencies.json"
+    if deps_file.is_file():
+        try:
+            data = json.loads(deps_file.read_text(encoding="utf-8"))
+            avail = data.get("capabilities", {}).get("capture", {}).get("available_browsers")
+            if isinstance(avail, list):
+                cached = avail
+        except (OSError, ValueError, TypeError):
+            cached = None
+    if cached is not None:
+        available = cached
+    else:
+        available = detect_available_browsers(_find_playwright_chromium_cache())
+    if "chromium" in available:
+        return "chromium"
+    for candidate in ("msedge", "chrome"):
+        if candidate in available:
+            return candidate
+    return "chromium"
 
 
 def browser_channel(browser):
@@ -118,7 +174,7 @@ def resolve_binding(core, project_id, browser=None, profile_scope=None, fresh_pr
             "profile_dir": str(legacy_dir),
         }
 
-    chosen_browser = browser or (existing.get("browser") if existing else None) or "chromium"
+    chosen_browser = browser or (existing.get("browser") if existing else None) or _default_browser(core)
     browser_channel(chosen_browser)
 
     if fresh_profile:

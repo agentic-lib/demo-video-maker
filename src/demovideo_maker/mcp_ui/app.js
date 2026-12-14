@@ -280,13 +280,15 @@ if(collapseBtn)collapseBtn.onclick=()=>{collapseUserOverridden=true;collapsed=!c
 
 // --- Notifications & inline confirmation (sandbox-safe, no window.confirm) ---
 let noticeTimer;
-function notify(text,error=false){
+function notify(text,level=false){
   clearTimeout(noticeTimer);
   const n=$("#notice");
   n.textContent=text;
-  n.className=error?"error":"";
+  const isError=level===true||level==="error";
+  const isWarn=level==="warn";
+  n.className=isError?"error":isWarn?"warn":"";
   n.hidden=false;
-  if(!error)noticeTimer=setTimeout(()=>n.hidden=true,7000);
+  if(!isError&&!isWarn)noticeTimer=setTimeout(()=>n.hidden=true,7000);
 }
 
 function requestInlineConfirm(message,onAccept){
@@ -390,7 +392,7 @@ function renderExportVideoButton(assetId){
 }
 
 function block(title,subtitle){const n=node("section","section");if(title){const h=node("h3","",title);if(subtitle)h.append(" ",node("span","muted",subtitle));n.append(h);}return n;}
-function waiting(text){const n=node("div","waiting");n.setAttribute("role","status");n.append(node("span","spinner"),node("span","",text));return n;}
+function waiting(text,spinning=true){const n=node("div","waiting");n.setAttribute("role","status");if(spinning)n.append(node("span","spinner"));n.append(node("span","",text));return n;}
 
 function setDraft(){
   const s=current();
@@ -737,25 +739,25 @@ function shotEditor(body){
   const isShotOnlyInline=displayMode==="inline"&&initialRequestedStage==="shot_script";
   const reusable=project.scene_materials?.reusable_materials||[];
   const shotAccepted=!isShotOnlyInline&&current().state==="accepted";
-  const makingMaterials=shotAccepted&&project.control!=="paused"&&project.control!=="cancelled"&&material?.state!=="accepted";
+  const makingMaterials=shotAccepted&&material?.state==="running"&&project.control!=="paused"&&project.control!=="cancelled";
   scenes.forEach((s,i)=>{
     const ready=!isShotOnlyInline&&reusable.some(m=>m.scene_id===s.id);
     const sceneLoading=makingMaterials&&!ready;
     const b=button("",()=>{sceneIndex=i;renderEditor();},"scene-button"+(i===sceneIndex?" active":"")+(sceneLoading?" loading":""));
-    const metaText=ready?s.duration_seconds+" 秒 · 素材就绪":shotAccepted?s.duration_seconds+" 秒 · 素材准备中":s.duration_seconds+" 秒";
+    const metaText=ready?s.duration_seconds+" 秒 · 素材就绪":makingMaterials?s.duration_seconds+" 秒 · 素材制作中":s.duration_seconds+" 秒";
     b.append(node("span","scene-index",String(i+1).padStart(2,"0")),node("strong","",s.title||"未命名分镜"),node("small","muted",metaText));
     nav.append(b);
   });
   const add=button("＋ 添加镜头",()=>{draft.scenes.push({id:"scene_"+makeId(),title:"",visual_description:"",duration_seconds:3,narration:"",caption:"",direction:{},recording_script:{}});sceneIndex=draft.scenes.length-1;markDirty();renderEditor();},"small");
   add.disabled=!canEdit();nav.append(add);layout.append(nav);
   const scene=scenes[sceneIndex];
-  if(!scene){layout.append(waiting("等待 Agent 生成分镜…"));body.append(layout);return;}
+  if(!scene){layout.append(waiting("等待 Agent 生成分镜…",current().state==="running"));body.append(layout);return;}
   const i=sceneIndex,main=block(),m=isShotOnlyInline?null:reusable.find(v=>v.scene_id===scene.id);
   const changed=dirty&&JSON.stringify(scene)!==JSON.stringify(current().content?.scenes?.find(v=>v.id===scene.id));
   if(m&&!changed){
     main.append(mcpSceneMediaPreview(m.asset_id,m.source_start));
-  }else if(shotAccepted){
-    main.append(waiting("素材制作中，准备好后自动展示…"));
+  }else if(makingMaterials){
+    main.append(waiting("素材制作中，准备好后自动展示…",true));
   }
   const titleRow=node("div","shot-title-row");
   titleRow.append(input("镜头名称",["scenes",i,"title"],"line"),input("时长（秒）",["scenes",i,"duration_seconds"],"number"));
@@ -779,8 +781,8 @@ function shotEditor(body){
   for(const [label,key]of [["镜头目的","story_goal"],["剪辑时机","timing_note"],["必须保留","must_keep"],["连续性","continuity_note"]])more.append(input(label,["scenes",i,"direction",key]));
   details.append(more);side.append(details);
   layout.append(main,side);body.append(layout);
-  if(shotAccepted&&["ready","running"].includes(material.state)){
-    body.append(waiting("正在根据已确认分镜准备素材，完成后在本页确认进入视频制作。"));
+  if(makingMaterials){
+    body.append(waiting("正在根据已确认分镜准备素材，完成后在本页确认进入视频制作。",true));
   }
 }
 
@@ -864,7 +866,13 @@ function videoPlayer(){
 function videoEditor(body){
   const s=current();
   if(!["accepted","awaiting_review"].includes(s.state)||!s.revision){
-    body.append(waiting("视频制作中，完成后自动展示…"));
+    body.append(
+      s.state==="running"
+        ?waiting("视频制作中，完成后自动展示…",true)
+        :s.state==="ready"
+          ?waiting("等待 Agent 开始合成视频（如未自动推进，请在对话中回复“继续”）",false)
+          :waiting("等待前置阶段完成…",false)
+    );
   }else{
     body.append(videoPlayer());
   }
@@ -901,7 +909,13 @@ function renderEditor(){
   const s=current();if(!s)return;
   if(s.stale)body.append(node("p","warning","上游已变化，正在等待更新。旧成果仅供参考。"));
   if(!s.revision&&selected!=="video_production"){
-    body.append(waiting(s.state==="locked"?"等待前置阶段完成…":"Agent 制作中，成果将自动载入…"));
+    body.append(
+      s.state==="running"
+        ?waiting("Agent 制作中，成果将自动载入…",true)
+        :s.state==="ready"
+          ?waiting("等待 Agent 开始制作（如未自动推进，请在对话中回复“继续”）",false)
+          :waiting("等待前置阶段完成…",false)
+    );
     updateActions();scheduleSizeReport();return;
   }
   if(selected==="product_analysis")analysisEditor(body);
@@ -917,7 +931,7 @@ function renderEditor(){
   }
   $(".actionbar").hidden=selected==="video_production";
   if(selected==="video_production"){
-    $(".workspace-head>.muted").textContent=s.state==="accepted"?"已交付 · 可按范围提交修改":"制作中";
+    $(".workspace-head>.muted").textContent=s.state==="accepted"?"已交付 · 可按范围提交修改":s.state==="awaiting_review"?"等待审阅":s.state==="running"?"制作中":s.state==="ready"?"等待 Agent 开始":"未开始";
   }
   updateActions();
   scheduleSizeReport();
@@ -949,17 +963,20 @@ async function perform(fn,message,{autoCollapseOnSend=false,collapsedLabel="已�
   try{
     const result=await fn();
     dirty=false;feedbackDirty=false;
-    let msgText=typeof message==="function"?message(result):message;
     let sentContinuation=false;
     if(result?.continuation_message){
       sentContinuation=await sendHostMessage(result.continuation_message);
-      if(!sentContinuation){
-        msgText+="（当前宿主不支持自动发送继续消息，请在对话中通知 Agent 继续）";
-        if(autoCollapseOnSend&&displayMode==="inline")collapseUserOverridden=true;
-      }
+      if(!sentContinuation&&autoCollapseOnSend&&displayMode==="inline")collapseUserOverridden=true;
+    }
+    const resolved=typeof message==="function"?message(result,{sentContinuation}):message;
+    let msgText=typeof resolved==="string"?resolved:(resolved?.text||"");
+    let msgLevel=typeof resolved==="object"&&resolved!==null?(resolved.level||false):false;
+    if(result?.continuation_message&&!sentContinuation){
+      if(typeof message!=="function")msgText+="（未自动通知 Agent，请在对话中回复“继续”）";
+      if(!msgLevel)msgLevel="warn";
     }
     if(displayMode==="fullscreen"){
-      following=true;
+      following=!result?.continuation_message||sentContinuation;
       await refresh(true);
     }else{
       if(result?.revision!==undefined&&result?.revision!==null)editorRevision=result.revision;
@@ -970,7 +987,7 @@ async function perform(fn,message,{autoCollapseOnSend=false,collapsedLabel="已�
         applyCollapsed();
       }
     }
-    notify(msgText);
+    notify(msgText,msgLevel);
   }catch(e){
     notify(e.message,true);
   }finally{
@@ -997,10 +1014,14 @@ function confirmCurrent(sceneOnly=false){
   return perform(()=>{
     const req=confirmationBody();
     return callTool("dvm_confirm_stage",req.args);
-  },result=>{
-    if(project.status==="completed")return "内容已保存并确认，视频交付已完成。";
-    if(project.control==="paused")return "内容已保存并确认；项目已暂停，不发送继续请求。";
-    if(result?.continuation_message)return "内容已保存并确认，已通知 Agent 继续。";
+  },(result,{sentContinuation})=>{
+    if(result?.next?.next_action==="completed")return "内容已保存并确认，视频交付已完成。";
+    if(result?.next?.next_action==="paused"||project.control==="paused")return "内容已保存并确认；项目已暂停，不发送继续请求。";
+    if(result?.continuation_message){
+      return sentContinuation
+        ?"内容已保存并确认，已通知 Agent 继续。"
+        :{text:"内容已保存并确认，但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复“继续”推进下一步。",level:"warn"};
+    }
     return "内容已保存并确认。";
   },{autoCollapseOnSend:true,collapsedLabel:"已确认"});
 }
@@ -1015,7 +1036,9 @@ function submitChange(value,feedback){
   if(displayMode==="inline"||displayMode==="fullscreen")args.display_mode=displayMode;
   return perform(
     ()=>callTool("dvm_request_change",args),
-    "修改意见已保存，已通知 Agent 按范围修改。",
+    (_result,{sentContinuation})=>sentContinuation
+      ?"修改意见已保存，已通知 Agent 按范围修改。"
+      :{text:"修改意见已保存，但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复“继续”按反馈修改。",level:"warn"},
     {autoCollapseOnSend:true,collapsedLabel:"已提交修改"}
   );
 }
@@ -1031,10 +1054,7 @@ function progressState(g){
 function isGroupInProgress(g){
   if(!project||project.control==="paused"||project.control==="cancelled")return false;
   const states=g.stages.map(id=>stage(id)).filter(Boolean);
-  if(!states.length)return false;
-  if(states.some(s=>s.state==="running"))return true;
-  if(g.id===activeGroup(project)&&!states.every(s=>s.state==="accepted")&&!states.some(s=>s.state==="awaiting_review"))return true;
-  return false;
+  return states.some(s=>s.state==="running");
 }
 
 function buildProjectList(){
@@ -1069,10 +1089,18 @@ function buildProject(){
   const work=node("section","workspace"),header=node("div","workspace-head");
   header.append(node("h2","",groups.find(g=>g.id===selected)?.title||"制作"));
   const material=stage("material_preparation");
+  const stageStatusLabel=s=>s?.state==="awaiting_review"?"等待审阅":s?.state==="accepted"?"已确认":s?.state==="running"?"制作中":s?.state==="ready"?"等待 Agent 开始":"未开始";
   if(selected==="shot_script"){
-    header.append(node("span","muted",current().state==="awaiting_review"?"先确认分镜，再制作素材":material.state==="awaiting_review"?"素材已就绪，可确认进入视频制作":"逐镜查看与修改"));
+    const cur=current();
+    const shotStatus=cur?.state==="awaiting_review"?"先确认分镜，再制作素材"
+      :cur?.state==="accepted"&&material?.state==="ready"?"分镜已确认，等待 Agent 开始制作素材"
+      :cur?.state==="accepted"&&material?.state==="running"?"素材制作中"
+      :material?.state==="awaiting_review"?"素材已就绪，可确认进入视频制作"
+      :cur?.state==="accepted"?"逐镜查看与修改"
+      :stageStatusLabel(cur);
+    header.append(node("span","muted",shotStatus));
   }else{
-    header.append(node("span","muted",current().state==="awaiting_review"?"等待审阅":current().state==="accepted"?"已确认":"制作中"));
+    header.append(node("span","muted",stageStatusLabel(current())));
   }
   work.append(header);
   const editor=node("div","editor-body");editor.id="editor";work.append(editor);
@@ -1111,7 +1139,7 @@ async function selectReviewMode(mode){
       notify("已保存默认制作方式，正在继续…");
     }else if(!sent){
       collapseUserOverridden=true;
-      notify("已保存默认制作方式（当前宿主不支持自动发送继续消息，请在对话中通知 Agent 继续）");
+      notify("已保存默认制作方式，但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复继续。","warn");
     }
   }catch(e){
     busy=false;

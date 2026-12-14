@@ -88,12 +88,13 @@ def doctor(core):
         media = {"ready": True, "executable": executable}
     except DomainError as exc:
         media = {"ready": False, "error": str(exc)}
+    playwright_version = query(core, "from importlib.metadata import version; print(version('playwright'))")
     browser = query(core, "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()")
     available_browsers = detect_available_browsers(browser)
-    capture = {"ready": bool(browser and Path(browser).is_file()), "browser": browser,
+    capture = {"ready": bool(playwright_version and available_browsers), "browser": browser,
                "available_browsers": available_browsers,
                "python": tool_python(core),
-               "package_version": query(core, "from importlib.metadata import version; print(version('playwright'))")}
+               "package_version": playwright_version}
     tts_version = query(core, "import edge_tts; from importlib.metadata import version; print(version('edge-tts'))")
     tts = {"ready": bool(tts_version), "engine": "edge-tts", "python": tool_python(core),
            "package_version": tts_version}
@@ -102,7 +103,7 @@ def doctor(core):
     return result
 
 
-def install(core, capabilities):
+def install(core, capabilities, *, download_chromium=False):
     require(set(capabilities) <= {"capture", "media", "render", "tts"}, "INVALID_INPUT", "Unknown capability.")
     interpreter = managed_python(core)
     if not interpreter.exists():
@@ -114,16 +115,26 @@ def install(core, capabilities):
         packages.append("playwright>=1.65,<2")
     if "tts" in capabilities:
         packages.append("edge-tts>=6.1,<8")
-    commands = []
     if packages:
-        commands.append([str(interpreter), "-m", "pip", "install", *packages])
-    if "capture" in capabilities:
-        commands.append([str(interpreter), "-m", "playwright", "install", "chromium"])
-    for command in commands:
+        command = [str(interpreter), "-m", "pip", "install", *packages]
         print("Installing: " + " ".join(command), file=sys.stderr)
         code = subprocess.call(command, stdout=sys.stderr, stderr=sys.stderr)
         require(code == 0, "INSTALL_FAILED", "Dependency installer failed. Re-run doctor for details.", {"command": command, "exit_code": code})
+    skipped_chromium_download = False
+    if "capture" in capabilities:
+        chromium_exe = query(core, "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()")
+        available_browsers = detect_available_browsers(chromium_exe)
+        if available_browsers and not download_chromium:
+            skipped_chromium_download = True
+            print(f"Reusing existing browser(s) {available_browsers}; skipping Playwright Chromium download.", file=sys.stderr)
+        else:
+            command = [str(interpreter), "-m", "playwright", "install", "chromium"]
+            print("Installing: " + " ".join(command), file=sys.stderr)
+            code = subprocess.call(command, stdout=sys.stderr, stderr=sys.stderr)
+            require(code == 0, "INSTALL_FAILED", "Dependency installer failed. Re-run doctor for details.", {"command": command, "exit_code": code})
     report = doctor(core)
+    if "capture" in capabilities:
+        report["skipped_chromium_download"] = skipped_chromium_download
     snapshot = subprocess.run([str(interpreter), "-m", "pip", "freeze", "--all"], capture_output=True,
                               text=True, encoding="utf-8", errors="replace", timeout=30)
     report["installed_packages"] = snapshot.stdout.splitlines() if snapshot.returncode == 0 else []

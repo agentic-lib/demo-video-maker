@@ -127,7 +127,7 @@ class MCPAppsProtocolTests(unittest.TestCase):
         self.assertIn("focus_seq", html)
         self.assertIn("ui/request-display-mode", html)
         self.assertNotIn("确认分镜后制作素材", html)
-        self.assertIn("else if(shotAccepted)", html)
+        self.assertIn("else if(makingMaterials)", html)
         self.assertIn("MCP_CHUNK_LENGTH=524288", html)
         self.assertIn("MAX_INLINE_VIDEO_BYTES=32*1024*1024", html)
         self.assertIn("MAX_DATA_URL_BYTES=8*1024*1024", html)
@@ -956,7 +956,7 @@ class MediaStreamBridgeTests(unittest.TestCase):
         self.assertIn("liveProject", html)
         self.assertIn("const liveStage=id=>(liveProject||project)?.stages?.find(s=>s.id===id)", html)
         self.assertIn('if(displayMode==="inline"&&project)', html)
-        self.assertIn('if(displayMode==="fullscreen"){\n      following=true;\n      await refresh(true);', html)
+        self.assertIn('if(displayMode==="fullscreen"){\n      following=!result?.continuation_message||sentContinuation;\n      await refresh(true);', html)
         self.assertIn('inlineConfirmed=true;', html)
         self.assertIn('if(displayMode!=="fullscreen"||viewKind!=="workbench"||!projectId)return;', html)
         self.assertIn('following=displayMode==="fullscreen"', html)
@@ -992,6 +992,24 @@ class MediaStreamBridgeTests(unittest.TestCase):
         self.assertNotIn("制作设置", html)
         self.assertNotIn("renderSettings", html)
         self.assertIn("args.display_mode=displayMode", html)
+        # Accurate continuation/completion notifications and warning banner style
+        self.assertIn('#notice.warn{background:#b45309}', html)
+        self.assertIn('if(result?.next?.next_action==="completed")return "内容已保存并确认，视频交付已完成。";', html)
+        self.assertIn('if(result?.next?.next_action==="paused"||project.control==="paused")return "内容已保存并确认；项目已暂停，不发送继续请求。";', html)
+        self.assertIn('内容已保存并确认，但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复“继续”推进下一步。', html)
+        self.assertIn('修改意见已保存，但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复“继续”按反馈修改。', html)
+        self.assertIn('已保存默认制作方式，但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复继续。', html)
+        self.assertNotIn('if(project.status==="completed")return "内容已保存并确认，视频交付已完成。";', html)
+        # Strict running vs ready distinction for progress ring, shot materials, and static ready placeholders
+        self.assertIn('function waiting(text,spinning=true)', html)
+        self.assertIn('return states.some(s=>s.state==="running");', html)
+        self.assertNotIn('if(g.id===activeGroup(project)&&!states.every(s=>s.state==="accepted")', html)
+        self.assertIn('const makingMaterials=shotAccepted&&material?.state==="running"&&project.control!=="paused"&&project.control!=="cancelled";', html)
+        self.assertIn('const metaText=ready?s.duration_seconds+" 秒 · 素材就绪":makingMaterials?s.duration_seconds+" 秒 · 素材制作中":s.duration_seconds+" 秒";', html)
+        self.assertIn('}else if(makingMaterials){\n    main.append(waiting("素材制作中，准备好后自动展示…",true));', html)
+        self.assertIn('waiting("等待 Agent 开始制作（如未自动推进，请在对话中回复“继续”）",false)', html)
+        self.assertIn('waiting("等待 Agent 开始合成视频（如未自动推进，请在对话中回复“继续”）",false)', html)
+        self.assertIn('分镜已确认，等待 Agent 开始制作素材', html)
 
     def test_ensure_local_preview_auto_upgrades_stale_workbench_missing_capability(self):
         pid, clip_id, _, _ = _advance_to_delivered_video(self.core, self.root)
@@ -1032,6 +1050,193 @@ class MediaStreamBridgeTests(unittest.TestCase):
         self.assertEqual(info["origin"], fresh_meta["origin"])
         self.assertIsNotNone(info["video_stream_url"])
         self.assertIn("/media-stream/", info["video_stream_url"])
+
+    def test_skill_install_env_injection_and_update_backup(self):
+        from demovideo_maker import cli
+        from demovideo_maker.errors import DomainError
+
+        skills_dir = self.root / "skills"
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        parsed = cli.parser().parse_args([
+            "--data-dir", str(self.core.root),
+            "skill", "install", "--to", str(skills_dir), "--ui", "mcp-apps",
+        ])
+        res = cli.dispatch(parsed)
+        skill_md = Path(res["path"])
+        self.assertTrue(skill_md.exists())
+        text = skill_md.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("---\n"))
+        self.assertIn("## Installed environment (use directly in new sessions)", text)
+        self.assertIn(str(self.core.root.resolve()), text)
+        self.assertFalse(res["updated"])
+        self.assertIsNone(res["backup_path"])
+
+        # Without --update, installing again raises OUTPUT_EXISTS.
+        with self.assertRaises(DomainError) as ctx:
+            cli.dispatch(parsed)
+        self.assertEqual(ctx.exception.code, "OUTPUT_EXISTS")
+
+        # With --update, creates a backup and updates SKILL.md cleanly.
+        skill_md.write_text(text + "\n<!-- custom marker -->\n", encoding="utf-8")
+        parsed_update = cli.parser().parse_args([
+            "--data-dir", str(self.core.root),
+            "skill", "install", "--to", str(skills_dir), "--ui", "mcp-apps", "--update",
+        ])
+        res2 = cli.dispatch(parsed_update)
+        self.assertTrue(res2["updated"])
+        self.assertIsNotNone(res2["backup_path"])
+        backup_file = Path(res2["backup_path"]) / "SKILL.md"
+        self.assertTrue(backup_file.exists())
+        self.assertIn("<!-- custom marker -->", backup_file.read_text(encoding="utf-8"))
+        self.assertNotIn("<!-- custom marker -->", skill_md.read_text(encoding="utf-8"))
+
+    def test_mcp_install_idempotent_for_copilot_vscode_codex(self):
+        import tomllib
+        from demovideo_maker import cli
+
+        # 1. Copilot JSON merge + backup
+        copilot_cfg = self.root / "copilot-mcp.json"
+        copilot_cfg.write_text(json.dumps({"mcpServers": {"other": {"type": "local", "command": "echo"}}}), encoding="utf-8")
+        p_copilot = cli.parser().parse_args([
+            "--data-dir", str(self.core.root),
+            "mcp", "install", "--client", "copilot", "--config-path", str(copilot_cfg),
+            "--csp-local-origin", "--csp-resource-domains", "blob:,data:",
+        ])
+        out_copilot = cli.dispatch(p_copilot)
+        self.assertIsNotNone(out_copilot["backup_path"])
+        self.assertTrue(Path(out_copilot["backup_path"]).exists())
+        data_copilot = json.loads(copilot_cfg.read_text(encoding="utf-8"))
+        self.assertIn("other", data_copilot["mcpServers"])
+        dvm_c = data_copilot["mcpServers"]["demovideo-maker"]
+        self.assertEqual(dvm_c["type"], "local")
+        self.assertEqual(dvm_c["tools"], ["*"])
+        self.assertIn("--csp-local-origin", dvm_c["args"])
+        self.assertIn("blob:,data:", dvm_c["args"])
+
+        # 2. VS Code JSON merge
+        vscode_cfg = self.root / "vscode-mcp.json"
+        vscode_cfg.write_text(json.dumps({"servers": {"keep": {"type": "stdio", "command": "foo"}}}), encoding="utf-8")
+        p_vscode = cli.parser().parse_args([
+            "--data-dir", str(self.core.root),
+            "mcp", "install", "--client", "vscode", "--config-path", str(vscode_cfg),
+        ])
+        cli.dispatch(p_vscode)
+        data_vscode = json.loads(vscode_cfg.read_text(encoding="utf-8"))
+        self.assertIn("keep", data_vscode["servers"])
+        self.assertEqual(data_vscode["servers"]["demovideo-maker"]["type"], "stdio")
+
+        # 3. Codex TOML append & idempotent update preserving unrelated sections
+        codex_cfg = self.root / "codex-config.toml"
+        codex_cfg.write_text('model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "other-bin"\nargs = ["serve"]\n', encoding="utf-8")
+        p_codex1 = cli.parser().parse_args([
+            "--data-dir", str(self.core.root),
+            "mcp", "install", "--client", "codex", "--config-path", str(codex_cfg),
+        ])
+        cli.dispatch(p_codex1)
+        parsed1 = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(parsed1["model"], "gpt-5")
+        self.assertEqual(parsed1["mcp_servers"]["other"]["command"], "other-bin")
+        self.assertTrue(parsed1["mcp_servers"]["demovideo-maker"]["enabled"])
+        self.assertNotIn("--csp-local-origin", parsed1["mcp_servers"]["demovideo-maker"]["args"])
+
+        # Re-run with CSP flag: must replace in place without duplicating header.
+        p_codex2 = cli.parser().parse_args([
+            "--data-dir", str(self.core.root),
+            "mcp", "install", "--client", "codex", "--config-path", str(codex_cfg),
+            "--csp-local-origin",
+        ])
+        cli.dispatch(p_codex2)
+        raw2 = codex_cfg.read_text(encoding="utf-8")
+        self.assertEqual(raw2.count("[mcp_servers.demovideo-maker]"), 1)
+        parsed2 = tomllib.loads(raw2)
+        self.assertEqual(parsed2["mcp_servers"]["other"]["command"], "other-bin")
+        self.assertIn("--csp-local-origin", parsed2["mcp_servers"]["demovideo-maker"]["args"])
+
+    def test_ui_status_and_doctor_sync_with_installed_mcp_config(self):
+        from demovideo_maker import cli
+        from demovideo_maker.ui_config import set_ui_mode, ui_status
+
+        set_ui_mode(self.core, "mcp-apps")
+        copilot_cfg = self.root / "sync-copilot.json"
+        p_install = cli.parser().parse_args([
+            "--data-dir", str(self.core.root),
+            "mcp", "install", "--client", "copilot", "--config-path", str(copilot_cfg),
+            "--csp-resource-domains", "blob:,data:",
+        ])
+        install_res = cli.dispatch(p_install)
+        expected_args = install_res["server"]["args"]
+
+        status = ui_status(self.core)
+        self.assertEqual(status["mode"], "mcp-apps")
+        self.assertEqual(status["mcp_server"]["args"], expected_args)
+        self.assertEqual(status["mcp_server"]["client"], "copilot")
+        self.assertEqual(status["mcp_server"]["config_path"], str(copilot_cfg.resolve()))
+        self.assertIn("copilot", status["installed_clients"])
+
+        # doctor via CLI returns the exact same synchronized mcp_server args
+        p_doctor = cli.parser().parse_args(["--data-dir", str(self.core.root), "doctor"])
+        doc = cli.dispatch(p_doctor)
+        self.assertEqual(doc["ui"]["mcp_server"]["args"], expected_args)
+        self.assertEqual(doc["ui"]["mcp_server"]["config_path"], str(copilot_cfg.resolve()))
+
+        # Changing mode back and forth preserves installed_clients / mcp_server
+        set_ui_mode(self.core, "web")
+        set_ui_mode(self.core, "mcp-apps")
+        self.assertEqual(ui_status(self.core)["mcp_server"]["args"], expected_args)
+
+    def test_mcp_check_real_stdio_handshake_and_cli_dispatch(self):
+        from demovideo_maker import cli
+        from demovideo_maker.errors import DomainError
+        from demovideo_maker.ui_config import check_mcp_server
+
+        # Install copilot & codex configs with CSP resource domains and run real stdio handshake against both
+        copilot_cfg = self.root / "check-copilot.json"
+        cli.dispatch(cli.parser().parse_args([
+            "--data-dir", str(self.core.root),
+            "mcp", "install", "--client", "copilot", "--config-path", str(copilot_cfg),
+            "--csp-resource-domains", "blob:,data:",
+        ]))
+        codex_cfg = self.root / "check-codex.toml"
+        cli.dispatch(cli.parser().parse_args([
+            "--data-dir", str(self.core.root),
+            "mcp", "install", "--client", "codex", "--config-path", str(codex_cfg),
+            "--csp-resource-domains", "blob:,data:",
+        ]))
+
+        # CLI `mcp check --client copilot --config-path ...`
+        p_check_copilot = cli.parser().parse_args([
+            "--data-dir", str(self.core.root),
+            "mcp", "check", "--client", "copilot", "--config-path", str(copilot_cfg), "--timeout", "15",
+        ])
+        res_copilot = cli.dispatch(p_check_copilot)
+        self.assertTrue(res_copilot["ok"])
+        self.assertEqual(res_copilot["config_path"], str(copilot_cfg.resolve()))
+        self.assertIsInstance(res_copilot["server_info"], dict)
+        self.assertGreater(res_copilot["tool_count"], 5)
+        self.assertTrue(res_copilot["ui_resource_ok"])
+        self.assertEqual(
+            res_copilot["ui_meta"],
+            {"prefersBorder": True, "csp": {"resourceDomains": ["blob:", "data:"]}},
+        )
+
+        # `check_mcp_server` against Codex TOML config
+        res_codex = check_mcp_server(self.core, client="codex", config_path=str(codex_cfg), timeout=15.0)
+        self.assertTrue(res_codex["ok"])
+        self.assertEqual(res_codex["config_path"], str(codex_cfg.resolve()))
+        self.assertEqual(
+            res_codex["ui_meta"],
+            {"prefersBorder": True, "csp": {"resourceDomains": ["blob:", "data:"]}},
+        )
+
+        # Default (no --client / --config-path) uses ui.json recorded mcp_server
+        res_default = check_mcp_server(self.core, timeout=15.0)
+        self.assertTrue(res_default["ok"])
+        self.assertEqual(res_default["config_path"], str(codex_cfg.resolve()))
+
+        # Missing config file raises MCP_CHECK_FAILED
+        with self.assertRaises(DomainError) as ctx:
+            check_mcp_server(self.core, client="copilot", config_path=str(self.root / "missing.json"))
+        self.assertEqual(ctx.exception.code, "MCP_CHECK_FAILED")
 
     def test_ensure_local_preview_restarts_and_retries_on_404_stream_token(self):
         pid, clip_id, _, _ = _advance_to_delivered_video(self.core, self.root)
