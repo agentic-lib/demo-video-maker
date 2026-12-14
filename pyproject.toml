@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "demovideo-maker"
-version = "0.5.0"
+version = "0.6.0"
 description = "CLI-first demo video workflows for your own agent, with an editable local workbench."
 requires-python = ">=3.11"
 dependencies = []

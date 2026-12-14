@@ -42,7 +42,7 @@ class BrowserProfileTests(unittest.TestCase):
                 pass
             st = status(core, first)
             self.assertEqual(st['state'], 'closed')
-            self.assertEqual(st['browser'], 'chromium')
+            self.assertIn(st['browser'], VALID_BROWSERS)
             self.assertEqual(st['profile_scope'], 'project')
             self.assertFalse(st['shared_profile'])
             self.assertEqual(stop(core, first)['state'], 'closed')
@@ -84,15 +84,17 @@ class BrowserProfileTests(unittest.TestCase):
             st1 = status(core, p1)
             self.assertTrue(st1['shared_profile'])
             self.assertEqual(st1['origin'], 'https://portal.example.com')
-            self.assertEqual(st1['browser'], 'chromium')
+            self.assertIn(st1['browser'], VALID_BROWSERS)
 
             # Different browser channels for the same origin must use distinct profile directories.
+            chromium1 = resolve_binding(core, p1, browser='chromium')
             edge1 = resolve_binding(core, p1, browser='msedge')
             edge2 = resolve_binding(core, p2, browser='msedge')
             chrome1 = resolve_binding(core, p1, browser='chrome')
             self.assertEqual(edge1['profile_dir'], edge2['profile_dir'])
-            self.assertNotEqual(edge1['profile_dir'], b1['profile_dir'])
+            self.assertNotEqual(edge1['profile_dir'], chromium1['profile_dir'])
             self.assertNotEqual(chrome1['profile_dir'], edge1['profile_dir'])
+            self.assertNotEqual(chrome1['profile_dir'], chromium1['profile_dir'])
             self.assertTrue(Path(edge1['profile_dir']).name.startswith('msedge-'))
             self.assertTrue(Path(chrome1['profile_dir']).name.startswith('chrome-'))
 
@@ -308,6 +310,64 @@ class BrowserProfileTests(unittest.TestCase):
                 report_out = cli.dispatch(parsed_report)
             self.assertEqual(report_out['source_access']['state'], 'ready')
             mocked_report_save.assert_called_once_with(mock.ANY, pid)
+
+    def test_default_browser_fallback_and_skip_chromium_download(self):
+        with tempfile.TemporaryDirectory() as directory:
+            core = Core(directory)
+            pid = core.create('edge-only', 'demo', source='https://app.example.com')['project_id']
+
+            # doctor() marks capture ready when playwright + system msedge exist without Playwright chromium.
+            def fake_query(_core, code):
+                if 'executable_path' in code:
+                    return str(Path(directory) / 'missing-chromium.exe')
+                if "version('playwright')" in code:
+                    return '1.65.0'
+                return None
+
+            with mock.patch.object(dependencies, 'ffmpeg', side_effect=DomainError('DEPENDENCY_MISSING', 'no ffmpeg')), \
+                 mock.patch.object(dependencies, 'query', side_effect=fake_query), \
+                 mock.patch.object(dependencies, 'detect_available_browsers', return_value=['msedge']):
+                report = dependencies.doctor(core)
+            self.assertTrue(report['capabilities']['capture']['ready'])
+            self.assertEqual(report['capabilities']['capture']['available_browsers'], ['msedge'])
+
+            # resolve_binding falls back to msedge when chromium is unavailable.
+            with mock.patch.object(product_browser, 'detect_available_browsers', return_value=['msedge']):
+                binding = resolve_binding(core, pid)
+            self.assertEqual(binding['browser'], 'msedge')
+
+            # dependencies.install(['capture']) skips `playwright install chromium` when msedge is available.
+            commands = []
+            fake_py = Path(directory) / 'fake-python.exe'
+            fake_py.write_text('', encoding='utf-8')
+
+            def fake_call(cmd, **_kwargs):
+                commands.append(cmd)
+                return 0
+
+            fake_freeze = mock.Mock(returncode=0, stdout='playwright==1.65.0\n', stderr='')
+
+            with mock.patch.object(dependencies, 'managed_python', return_value=fake_py), \
+                 mock.patch.object(dependencies, 'ffmpeg', side_effect=DomainError('DEPENDENCY_MISSING', 'no ffmpeg')), \
+                 mock.patch.object(dependencies, 'query', side_effect=fake_query), \
+                 mock.patch.object(dependencies, 'detect_available_browsers', return_value=['msedge']), \
+                 mock.patch.object(dependencies.subprocess, 'call', side_effect=fake_call), \
+                 mock.patch.object(dependencies.subprocess, 'run', return_value=fake_freeze):
+                inst = dependencies.install(core, ['capture'])
+            self.assertTrue(inst['skipped_chromium_download'])
+            self.assertFalse(any('install' in c and 'chromium' in c for c in commands))
+
+            # Explicit download_chromium=True forces `playwright install chromium`.
+            commands.clear()
+            with mock.patch.object(dependencies, 'managed_python', return_value=fake_py), \
+                 mock.patch.object(dependencies, 'ffmpeg', side_effect=DomainError('DEPENDENCY_MISSING', 'no ffmpeg')), \
+                 mock.patch.object(dependencies, 'query', side_effect=fake_query), \
+                 mock.patch.object(dependencies, 'detect_available_browsers', return_value=['msedge']), \
+                 mock.patch.object(dependencies.subprocess, 'call', side_effect=fake_call), \
+                 mock.patch.object(dependencies.subprocess, 'run', return_value=fake_freeze):
+                inst_forced = dependencies.install(core, ['capture'], download_chromium=True)
+            self.assertFalse(inst_forced['skipped_chromium_download'])
+            self.assertTrue(any('playwright' in c and 'chromium' in c for c in commands))
 
     @unittest.skipUnless(os.environ.get('DVM_BROWSER_TEST'), 'Opt-in real Chromium')
     def test_login_persists_from_visible_inspection_to_capture(self):

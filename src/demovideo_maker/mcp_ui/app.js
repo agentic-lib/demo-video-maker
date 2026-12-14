@@ -157,8 +157,18 @@ function updateDisplayModeButton(){
   btn.hidden=displayMode==="fullscreen"||viewKind!=="workbench";
 }
 
+function modeDisplayLabel(mode){
+  return mode==="automatic"?"一键成片":"逐步骤审阅";
+}
+
 function collapsedSummaryText(){
   if(viewKind==="choose_mode"){
+    if(chooseModeData?.scope==="project"){
+      if(chooseModeData.decision==="switched")return "项目模式 · 已切换为"+modeDisplayLabel(chooseModeData.target_mode);
+      if(chooseModeData.decision==="kept")return "项目模式 · 保持"+modeDisplayLabel(chooseModeData.current_mode);
+      if(chooseModeData.stale)return "项目模式 · "+modeDisplayLabel(chooseModeData.liveMode||chooseModeData.current_mode);
+      return "确认切换当前项目模式";
+    }
     const mode=chooseModeData?.chosenMode||chooseModeData?.preferences?.default_mode;
     if(mode==="interactive")return "制作方式 · 逐步骤审阅";
     if(mode==="automatic")return "制作方式 · 一键成片";
@@ -182,6 +192,9 @@ function collapsedSummaryText(){
 function shouldAutoCollapseInline(){
   if(displayMode!=="inline")return false;
   if(viewKind==="choose_mode"){
+    if(chooseModeData?.scope==="project"){
+      return Boolean(chooseModeData.decision||chooseModeData.stale);
+    }
     const liveMode=chooseModeData?.chosenMode||chooseModeData?.preferences?.default_mode||null;
     return Boolean(liveMode||(initialSnapshot?.kind==="choose_mode"&&liveMode!==initialSnapshot.default_mode));
   }
@@ -280,13 +293,15 @@ if(collapseBtn)collapseBtn.onclick=()=>{collapseUserOverridden=true;collapsed=!c
 
 // --- Notifications & inline confirmation (sandbox-safe, no window.confirm) ---
 let noticeTimer;
-function notify(text,error=false){
+function notify(text,level=false){
   clearTimeout(noticeTimer);
   const n=$("#notice");
   n.textContent=text;
-  n.className=error?"error":"";
+  const isError=level===true||level==="error";
+  const isWarn=level==="warn";
+  n.className=isError?"error":isWarn?"warn":"";
   n.hidden=false;
-  if(!error)noticeTimer=setTimeout(()=>n.hidden=true,7000);
+  if(!isError&&!isWarn)noticeTimer=setTimeout(()=>n.hidden=true,7000);
 }
 
 function requestInlineConfirm(message,onAccept){
@@ -390,7 +405,7 @@ function renderExportVideoButton(assetId){
 }
 
 function block(title,subtitle){const n=node("section","section");if(title){const h=node("h3","",title);if(subtitle)h.append(" ",node("span","muted",subtitle));n.append(h);}return n;}
-function waiting(text){const n=node("div","waiting");n.setAttribute("role","status");n.append(node("span","spinner"),node("span","",text));return n;}
+function waiting(text,spinning=true){const n=node("div","waiting");n.setAttribute("role","status");if(spinning)n.append(node("span","spinner"));n.append(node("span","",text));return n;}
 
 function setDraft(){
   const s=current();
@@ -737,25 +752,25 @@ function shotEditor(body){
   const isShotOnlyInline=displayMode==="inline"&&initialRequestedStage==="shot_script";
   const reusable=project.scene_materials?.reusable_materials||[];
   const shotAccepted=!isShotOnlyInline&&current().state==="accepted";
-  const makingMaterials=shotAccepted&&project.control!=="paused"&&project.control!=="cancelled"&&material?.state!=="accepted";
+  const makingMaterials=shotAccepted&&material?.state==="running"&&project.control!=="paused"&&project.control!=="cancelled";
   scenes.forEach((s,i)=>{
     const ready=!isShotOnlyInline&&reusable.some(m=>m.scene_id===s.id);
     const sceneLoading=makingMaterials&&!ready;
     const b=button("",()=>{sceneIndex=i;renderEditor();},"scene-button"+(i===sceneIndex?" active":"")+(sceneLoading?" loading":""));
-    const metaText=ready?s.duration_seconds+" 秒 · 素材就绪":shotAccepted?s.duration_seconds+" 秒 · 素材准备中":s.duration_seconds+" 秒";
+    const metaText=ready?s.duration_seconds+" 秒 · 素材就绪":makingMaterials?s.duration_seconds+" 秒 · 素材制作中":s.duration_seconds+" 秒";
     b.append(node("span","scene-index",String(i+1).padStart(2,"0")),node("strong","",s.title||"未命名分镜"),node("small","muted",metaText));
     nav.append(b);
   });
   const add=button("＋ 添加镜头",()=>{draft.scenes.push({id:"scene_"+makeId(),title:"",visual_description:"",duration_seconds:3,narration:"",caption:"",direction:{},recording_script:{}});sceneIndex=draft.scenes.length-1;markDirty();renderEditor();},"small");
   add.disabled=!canEdit();nav.append(add);layout.append(nav);
   const scene=scenes[sceneIndex];
-  if(!scene){layout.append(waiting("等待 Agent 生成分镜…"));body.append(layout);return;}
+  if(!scene){layout.append(waiting("等待 Agent 生成分镜…",current().state==="running"));body.append(layout);return;}
   const i=sceneIndex,main=block(),m=isShotOnlyInline?null:reusable.find(v=>v.scene_id===scene.id);
   const changed=dirty&&JSON.stringify(scene)!==JSON.stringify(current().content?.scenes?.find(v=>v.id===scene.id));
   if(m&&!changed){
     main.append(mcpSceneMediaPreview(m.asset_id,m.source_start));
-  }else if(shotAccepted){
-    main.append(waiting("素材制作中，准备好后自动展示…"));
+  }else if(makingMaterials){
+    main.append(waiting("素材制作中，准备好后自动展示…",true));
   }
   const titleRow=node("div","shot-title-row");
   titleRow.append(input("镜头名称",["scenes",i,"title"],"line"),input("时长（秒）",["scenes",i,"duration_seconds"],"number"));
@@ -779,8 +794,8 @@ function shotEditor(body){
   for(const [label,key]of [["镜头目的","story_goal"],["剪辑时机","timing_note"],["必须保留","must_keep"],["连续性","continuity_note"]])more.append(input(label,["scenes",i,"direction",key]));
   details.append(more);side.append(details);
   layout.append(main,side);body.append(layout);
-  if(shotAccepted&&["ready","running"].includes(material.state)){
-    body.append(waiting("正在根据已确认分镜准备素材，完成后在本页确认进入视频制作。"));
+  if(makingMaterials){
+    body.append(waiting("正在根据已确认分镜准备素材，完成后在本页确认进入视频制作。",true));
   }
 }
 
@@ -864,7 +879,13 @@ function videoPlayer(){
 function videoEditor(body){
   const s=current();
   if(!["accepted","awaiting_review"].includes(s.state)||!s.revision){
-    body.append(waiting("视频制作中，完成后自动展示…"));
+    body.append(
+      s.state==="running"
+        ?waiting("视频制作中，完成后自动展示…",true)
+        :s.state==="ready"
+          ?waiting("等待 Agent 开始合成视频（如未自动推进，请在对话中回复“继续”）",false)
+          :waiting("等待前置阶段完成…",false)
+    );
   }else{
     body.append(videoPlayer());
   }
@@ -901,7 +922,13 @@ function renderEditor(){
   const s=current();if(!s)return;
   if(s.stale)body.append(node("p","warning","上游已变化，正在等待更新。旧成果仅供参考。"));
   if(!s.revision&&selected!=="video_production"){
-    body.append(waiting(s.state==="locked"?"等待前置阶段完成…":"Agent 制作中，成果将自动载入…"));
+    body.append(
+      s.state==="running"
+        ?waiting("Agent 制作中，成果将自动载入…",true)
+        :s.state==="ready"
+          ?waiting("等待 Agent 开始制作（如未自动推进，请在对话中回复“继续”）",false)
+          :waiting("等待前置阶段完成…",false)
+    );
     updateActions();scheduleSizeReport();return;
   }
   if(selected==="product_analysis")analysisEditor(body);
@@ -917,7 +944,7 @@ function renderEditor(){
   }
   $(".actionbar").hidden=selected==="video_production";
   if(selected==="video_production"){
-    $(".workspace-head>.muted").textContent=s.state==="accepted"?"已交付 · 可按范围提交修改":"制作中";
+    $(".workspace-head>.muted").textContent=s.state==="accepted"?"已交付 · 可按范围提交修改":s.state==="awaiting_review"?"等待审阅":s.state==="running"?"制作中":s.state==="ready"?"等待 Agent 开始":"未开始";
   }
   updateActions();
   scheduleSizeReport();
@@ -949,17 +976,20 @@ async function perform(fn,message,{autoCollapseOnSend=false,collapsedLabel="已�
   try{
     const result=await fn();
     dirty=false;feedbackDirty=false;
-    let msgText=typeof message==="function"?message(result):message;
     let sentContinuation=false;
     if(result?.continuation_message){
       sentContinuation=await sendHostMessage(result.continuation_message);
-      if(!sentContinuation){
-        msgText+="（当前宿主不支持自动发送继续消息，请在对话中通知 Agent 继续）";
-        if(autoCollapseOnSend&&displayMode==="inline")collapseUserOverridden=true;
-      }
+      if(!sentContinuation&&autoCollapseOnSend&&displayMode==="inline")collapseUserOverridden=true;
+    }
+    const resolved=typeof message==="function"?message(result,{sentContinuation}):message;
+    let msgText=typeof resolved==="string"?resolved:(resolved?.text||"");
+    let msgLevel=typeof resolved==="object"&&resolved!==null?(resolved.level||false):false;
+    if(result?.continuation_message&&!sentContinuation){
+      if(typeof message!=="function")msgText+="（未自动通知 Agent，请在对话中回复“继续”）";
+      if(!msgLevel)msgLevel="warn";
     }
     if(displayMode==="fullscreen"){
-      following=true;
+      following=!result?.continuation_message||sentContinuation;
       await refresh(true);
     }else{
       if(result?.revision!==undefined&&result?.revision!==null)editorRevision=result.revision;
@@ -970,7 +1000,7 @@ async function perform(fn,message,{autoCollapseOnSend=false,collapsedLabel="已�
         applyCollapsed();
       }
     }
-    notify(msgText);
+    notify(msgText,msgLevel);
   }catch(e){
     notify(e.message,true);
   }finally{
@@ -997,10 +1027,14 @@ function confirmCurrent(sceneOnly=false){
   return perform(()=>{
     const req=confirmationBody();
     return callTool("dvm_confirm_stage",req.args);
-  },result=>{
-    if(project.status==="completed")return "内容已保存并确认，视频交付已完成。";
-    if(project.control==="paused")return "内容已保存并确认；项目已暂停，不发送继续请求。";
-    if(result?.continuation_message)return "内容已保存并确认，已通知 Agent 继续。";
+  },(result,{sentContinuation})=>{
+    if(result?.next?.next_action==="completed")return "内容已保存并确认，视频交付已完成。";
+    if(result?.next?.next_action==="paused"||project.control==="paused")return "内容已保存并确认；项目已暂停，不发送继续请求。";
+    if(result?.continuation_message){
+      return sentContinuation
+        ?"内容已保存并确认，已通知 Agent 继续。"
+        :{text:"内容已保存并确认，但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复“继续”推进下一步。",level:"warn"};
+    }
     return "内容已保存并确认。";
   },{autoCollapseOnSend:true,collapsedLabel:"已确认"});
 }
@@ -1015,7 +1049,9 @@ function submitChange(value,feedback){
   if(displayMode==="inline"||displayMode==="fullscreen")args.display_mode=displayMode;
   return perform(
     ()=>callTool("dvm_request_change",args),
-    "修改意见已保存，已通知 Agent 按范围修改。",
+    (_result,{sentContinuation})=>sentContinuation
+      ?"修改意见已保存，已通知 Agent 按范围修改。"
+      :{text:"修改意见已保存，但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复“继续”按反馈修改。",level:"warn"},
     {autoCollapseOnSend:true,collapsedLabel:"已提交修改"}
   );
 }
@@ -1031,10 +1067,7 @@ function progressState(g){
 function isGroupInProgress(g){
   if(!project||project.control==="paused"||project.control==="cancelled")return false;
   const states=g.stages.map(id=>stage(id)).filter(Boolean);
-  if(!states.length)return false;
-  if(states.some(s=>s.state==="running"))return true;
-  if(g.id===activeGroup(project)&&!states.every(s=>s.state==="accepted")&&!states.some(s=>s.state==="awaiting_review"))return true;
-  return false;
+  return states.some(s=>s.state==="running");
 }
 
 function buildProjectList(){
@@ -1069,10 +1102,18 @@ function buildProject(){
   const work=node("section","workspace"),header=node("div","workspace-head");
   header.append(node("h2","",groups.find(g=>g.id===selected)?.title||"制作"));
   const material=stage("material_preparation");
+  const stageStatusLabel=s=>s?.state==="awaiting_review"?"等待审阅":s?.state==="accepted"?"已确认":s?.state==="running"?"制作中":s?.state==="ready"?"等待 Agent 开始":"未开始";
   if(selected==="shot_script"){
-    header.append(node("span","muted",current().state==="awaiting_review"?"先确认分镜，再制作素材":material.state==="awaiting_review"?"素材已就绪，可确认进入视频制作":"逐镜查看与修改"));
+    const cur=current();
+    const shotStatus=cur?.state==="awaiting_review"?"先确认分镜，再制作素材"
+      :cur?.state==="accepted"&&material?.state==="ready"?"分镜已确认，等待 Agent 开始制作素材"
+      :cur?.state==="accepted"&&material?.state==="running"?"素材制作中"
+      :material?.state==="awaiting_review"?"素材已就绪，可确认进入视频制作"
+      :cur?.state==="accepted"?"逐镜查看与修改"
+      :stageStatusLabel(cur);
+    header.append(node("span","muted",shotStatus));
   }else{
-    header.append(node("span","muted",current().state==="awaiting_review"?"等待审阅":current().state==="accepted"?"已确认":"制作中"));
+    header.append(node("span","muted",stageStatusLabel(current())));
   }
   work.append(header);
   const editor=node("div","editor-body");editor.id="editor";work.append(editor);
@@ -1111,7 +1152,7 @@ async function selectReviewMode(mode){
       notify("已保存默认制作方式，正在继续…");
     }else if(!sent){
       collapseUserOverridden=true;
-      notify("已保存默认制作方式（当前宿主不支持自动发送继续消息，请在对话中通知 Agent 继续）");
+      notify("已保存默认制作方式，但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复继续。","warn");
     }
   }catch(e){
     busy=false;
@@ -1120,9 +1161,130 @@ async function selectReviewMode(mode){
   }
 }
 
+async function confirmProjectModeSwitch(){
+  const data=chooseModeData;
+  if(busy||!data||data.scope!=="project"||data.decision||data.stale)return;
+  busy=true;
+  buildChooseModeCard();
+  try{
+    const res=await callTool("dvm_confirm_project_mode_change",{
+      project_id:data.project_id,
+      request_id:data.request_id,
+      target_mode:data.target_mode,
+      base_version:data.base_version,
+    });
+    chooseModeData={
+      ...data,
+      decision:"switched",
+      liveMode:res?.mode||data.target_mode,
+      liveVersion:res?.version,
+    };
+    const msg=res?.continuation_message||`已确认将当前项目（${data.project_id}）切换为「${modeDisplayLabel(data.target_mode)}」模式（仅影响本项目，全局偏好不变），请继续。`;
+    const sent=await sendHostMessage(msg);
+    busy=false;
+    buildChooseModeCard();
+    if(sent&&displayMode==="inline"){
+      collapsed=true;
+      applyCollapsed();
+      notify("已切换当前项目模式（全局偏好不变），正在继续…");
+    }else if(!sent){
+      collapseUserOverridden=true;
+      notify("已切换当前项目模式（全局偏好不变），但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复继续。","warn");
+    }
+  }catch(e){
+    busy=false;
+    if(/already been used|expired|changed|version mismatch/i.test(e.message||"")){
+      chooseModeData={...(chooseModeData||{}),stale:true};
+    }
+    buildChooseModeCard();
+    notify(e.message,true);
+  }
+}
+
+async function keepProjectMode(){
+  const data=chooseModeData;
+  if(busy||!data||data.scope!=="project"||data.decision||data.stale)return;
+  busy=true;
+  buildChooseModeCard();
+  try{
+    const res=await callTool("dvm_confirm_project_mode_change",{
+      project_id:data.project_id,
+      request_id:data.request_id,
+      target_mode:data.target_mode,
+      base_version:data.base_version,
+      decision:"keep",
+    });
+    chooseModeData={
+      ...data,
+      decision:"kept",
+      liveMode:res?.mode||data.current_mode,
+      liveVersion:res?.version,
+    };
+    const msg=res?.continuation_message||`已确认保持当前项目（${data.project_id}）的「${modeDisplayLabel(data.current_mode)}」模式（全局偏好不变），请继续。`;
+    const sent=await sendHostMessage(msg);
+    busy=false;
+    buildChooseModeCard();
+    if(sent&&displayMode==="inline"){
+      collapsed=true;
+      applyCollapsed();
+      notify("已保持当前项目模式，正在继续…");
+    }else if(!sent){
+      collapseUserOverridden=true;
+      notify("已保持当前项目模式，但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复继续。","warn");
+    }
+  }catch(e){
+    busy=false;
+    if(/already been used|expired|changed|version mismatch/i.test(e.message||"")){
+      chooseModeData={...(chooseModeData||{}),stale:true};
+    }
+    buildChooseModeCard();
+    notify(e.message,true);
+  }
+}
+
 function buildChooseModeCard(){
   const app=$("#app");app.replaceChildren();
   const data=chooseModeData||{};
+  if(data.scope==="project"){
+    const card=node("section","inline-card choose-mode-card project-mode-card");
+    const head=node("div","inline-card-head");
+    head.append(node("h2","","确认切换当前项目制作方式"));
+    const projLabel=data.project_name||data.project_id||"当前项目";
+    const reasonSuffix=data.reason?` · ${data.reason}`:"";
+    head.append(node("p","inline-card-sub",`项目：${projLabel}（当前：${modeDisplayLabel(data.current_mode)}）· 仅修改当前项目模式，不更改全局默认偏好${reasonSuffix}`));
+    card.append(head);
+
+    const locked=busy||Boolean(data.decision)||Boolean(data.stale);
+    const grid=node("div","choice-grid");
+    const targetDesc=data.target_mode==="automatic"
+      ?"仅对当前项目生效：后续阶段自动完成分析、大纲、录屏配音与合成（已有待审阶段仍需你确认）"
+      :"仅对当前项目生效：产品分析、故事大纲、分镜与素材每一步先由你把关再继续";
+    const switchBtn=button("",()=>confirmProjectModeSwitch(),"choice-card"+(data.decision==="switched"?" chosen":""));
+    switchBtn.id="confirm-project-mode-switch";
+    switchBtn.disabled=locked;
+    switchBtn.setAttribute("aria-pressed",data.decision==="switched"?"true":"false");
+    switchBtn.append(
+      node("span","choice-title",`切换到「${modeDisplayLabel(data.target_mode)}」`),
+      node("span","choice-desc",targetDesc)
+    );
+    const keepBtn=button("",()=>keepProjectMode(),"choice-card"+(data.decision==="kept"?" chosen":""));
+    keepBtn.id="keep-project-mode";
+    keepBtn.disabled=locked;
+    keepBtn.setAttribute("aria-pressed",data.decision==="kept"?"true":"false");
+    keepBtn.append(
+      node("span","choice-title",`保持「${modeDisplayLabel(data.current_mode)}」`),
+      node("span","choice-desc","不修改当前项目模式，继续按当前方式执行")
+    );
+    grid.append(switchBtn,keepBtn);
+    card.append(grid);
+    if(data.stale){
+      card.append(node("p","muted","项目设置已变化或此确认卡已过期，如需切换请重新发起。"));
+    }
+    app.append(card);
+    applyCollapsed();
+    scheduleSizeReport();
+    return;
+  }
   const ctx=data.context||{};
   const activeMode=data.chosenMode||data.preferences?.default_mode||null;
   const card=node("section","inline-card choose-mode-card");
@@ -1243,6 +1405,29 @@ function buildLoginGateCard(){
 
 async function refreshChooseModePreferences(){
   if(!initialized||viewKind!=="choose_mode")return;
+  if(chooseModeData?.scope==="project"){
+    if(!chooseModeData.project_id)return;
+    try{
+      const res=await callTool("dvm_get_project",{project_id:chooseModeData.project_id});
+      const live=res?.project;
+      if(!live||viewKind!=="choose_mode"||chooseModeData?.scope!=="project")return;
+      const pending=live.pending_mode_change;
+      const stillPending=Boolean(pending&&pending.request_id===chooseModeData.request_id);
+      const versionMoved=typeof live.version==="number"&&live.version!==chooseModeData.base_version;
+      const modeMoved=live.mode&&live.mode!==chooseModeData.current_mode;
+      chooseModeData={
+        ...chooseModeData,
+        liveMode:live.mode,
+        liveVersion:live.version,
+        stale:Boolean(!stillPending||versionMoved||modeMoved),
+      };
+      if(!collapseUserOverridden&&displayMode==="inline"){
+        collapsed=shouldAutoCollapseInline();
+      }
+      buildChooseModeCard();
+    }catch{}
+    return;
+  }
   try{
     const res=await callTool("dvm_set_preferences",{});
     const prefs=res?.preferences;
@@ -1268,15 +1453,41 @@ function applyInitialPayload(payload){
   if(payload.view_kind==="choose_mode"){
     viewKind="choose_mode";
     applyViewKind();
-    project=null;projectId=null;
-    if(!initialSnapshot){
-      initialSnapshot={kind:"choose_mode",default_mode:payload.preferences?.default_mode||null};
+    project=null;
+    if(payload.scope==="project"){
+      projectId=payload.project_id||null;
+      if(!initialSnapshot){
+        initialSnapshot={
+          kind:"choose_mode",
+          scope:"project",
+          current_mode:payload.current_mode||null,
+          base_version:payload.base_version??null,
+        };
+      }
+      chooseModeData={
+        scope:"project",
+        project_id:payload.project_id||null,
+        project_name:payload.project_name||"",
+        current_mode:payload.current_mode||"interactive",
+        target_mode:payload.target_mode||"automatic",
+        base_version:payload.base_version,
+        request_id:payload.request_id||"",
+        reason:payload.reason||"",
+        decision:null,
+        stale:false,
+      };
+    }else{
+      projectId=null;
+      if(!initialSnapshot){
+        initialSnapshot={kind:"choose_mode",default_mode:payload.preferences?.default_mode||null};
+      }
+      chooseModeData={
+        scope:"global",
+        preferences:payload.preferences||{},
+        context:payload.context||{},
+        chosenMode:payload.preferences?.default_mode||null,
+      };
     }
-    chooseModeData={
-      preferences:payload.preferences||{},
-      context:payload.context||{},
-      chosenMode:payload.preferences?.default_mode||null,
-    };
     buildChooseModeCard();
     if(!collapseUserOverridden&&displayMode==="inline"){
       collapsed=shouldAutoCollapseInline();
@@ -1452,7 +1663,7 @@ window.addEventListener("message",event=>{
     if(args.stage&&!initialRequestedStage)initialRequestedStage=args.stage;
     if(args.project_id&&!projectId)projectId=args.project_id;
     if(args.stage&&(displayMode==="inline"||!selected)){selected=groupOf(args.stage);following=false;}
-    if(args.project_id&&!project&&initialized)refresh(true).catch(()=>{});
+    if(args.project_id&&!args.target_mode&&!project&&initialized)refresh(true).catch(()=>{});
   }else if(msg.method==="ui/notifications/host-context-changed"){
     const ctx=msg.params||{};
     if(ctx.theme){hostTheme=ctx.theme;applyTheme();}
