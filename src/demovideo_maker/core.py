@@ -106,6 +106,11 @@ class Core:
                 CREATE TABLE IF NOT EXISTS change_requests(
                     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
                     stage_id TEXT NOT NULL, revision TEXT NOT NULL, continuation_id TEXT);
+                CREATE TABLE IF NOT EXISTS mode_change_requests(
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, from_mode TEXT NOT NULL,
+                    target_mode TEXT NOT NULL, base_version INTEGER NOT NULL, state TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, consumed_at TEXT,
+                    FOREIGN KEY(project_id) REFERENCES projects(id));
             """)
 
     def connect(self):
@@ -239,7 +244,27 @@ class Core:
             last = db.execute("SELECT * FROM continuations WHERE project_id=? ORDER BY rowid DESC LIMIT 1", (project_id,)).fetchone()
             p["continuation"] = dict(last) if last else None
             p["scene_materials"] = self._material_plan(db, project_id)
+            p["pending_mode_change"] = self._pending_mode_change(db, project_id)
             return p
+
+    def _pending_mode_change(self, db, project_id):
+        row = db.execute(
+            "SELECT id, project_id, from_mode, target_mode, base_version, reason, created_at "
+            "FROM mode_change_requests WHERE project_id=? AND state='pending' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "request_id": row["id"],
+            "project_id": row["project_id"],
+            "current_mode": row["from_mode"],
+            "target_mode": row["target_mode"],
+            "base_version": row["base_version"],
+            "reason": row["reason"],
+            "created_at": row["created_at"],
+        }
 
     def _material_plan(self, db, project_id, verify=False):
         shots = self._stage(db, project_id, "shot_script")
@@ -274,6 +299,13 @@ class Core:
         base = {"project_id": project_id, "mode": p["mode"]}
         if p["control"] != "running":
             return {**base, "next_action": p["control"]}
+        if p.get("pending_mode_change"):
+            return {
+                **base,
+                "next_action": "confirm_mode_change",
+                "pending_mode_change": p["pending_mode_change"],
+                "guidance": "Wait for the user to click Switch or Keep on the project mode confirmation card before executing stages. If the card is no longer visible, reopen it with dvm_choose_review_mode(project_id, target_mode, reason).",
+            }
         access = p["source_access"]
         if p["stages"][0]["state"] == "ready" and access and access["state"] != "ready":
             return {**base, "next_action": "await_login" if access["state"] == "login_required" else "inspect_source",
@@ -328,6 +360,11 @@ class Core:
         with self.transaction() as db:
             p = self._project(db, project_id)
             require(p["control"] == "running", "PROJECT_STOPPED", "Project is paused or cancelled.")
+            require(
+                self._pending_mode_change(db, project_id) is None,
+                "MODE_CHANGE_PENDING",
+                "A project mode change confirmation is pending; wait for the user to confirm or keep the current mode before executing. If the card was lost, reopen it with dvm_choose_review_mode.",
+            )
             self._refresh(db, project_id)
             s = self._stage(db, project_id, stage)
             require(s["state"] == "ready", "STAGE_NOT_READY", "Stage cannot be claimed.", {"state": s["state"]})
@@ -692,20 +729,115 @@ class Core:
             if action == "cancel":
                 db.execute("UPDATE attempts SET state='cancelled' WHERE project_id=? AND state='running'", (project_id,))
                 db.execute("UPDATE stages SET state='ready',execution_id=NULL WHERE project_id=? AND state='running'", (project_id,))
+                db.execute("UPDATE mode_change_requests SET state='superseded',consumed_at=? WHERE project_id=? AND state='pending'", (now(), project_id))
             self._event(db, project_id, "project_" + action, {})
         return self.next_action(project_id)
+
+    def request_project_mode_change(self, project_id, target_mode, reason=""):
+        require(target_mode in ("interactive", "automatic"), "INVALID_INPUT", "Valid review mode required.")
+        reason_text = str(reason or "").strip()
+        with self.transaction() as db:
+            p = self._project(db, project_id)
+            require(p["control"] != "cancelled", "PROJECT_STOPPED", "Cancelled projects cannot change mode.")
+            require(p["mode"] != target_mode, "INVALID_INPUT", f"Project is already in '{target_mode}' mode.")
+            ts = now()
+            db.execute(
+                "UPDATE mode_change_requests SET state='superseded',consumed_at=? WHERE project_id=? AND state='pending'",
+                (ts, project_id),
+            )
+            request_id = "mcr_" + uuid.uuid4().hex[:16]
+            db.execute(
+                "INSERT INTO mode_change_requests VALUES(?,?,?,?,?,?,?,?,?)",
+                (request_id, project_id, p["mode"], target_mode, p["version"], "pending", reason_text, ts, None),
+            )
+            self._event(db, project_id, "project_mode_change_requested", {
+                "request_id": request_id,
+                "from_mode": p["mode"],
+                "target_mode": target_mode,
+                "base_version": p["version"],
+                "reason": reason_text,
+            })
+            return {
+                "request_id": request_id,
+                "project_id": project_id,
+                "project_name": p["name"],
+                "from_mode": p["mode"],
+                "target_mode": target_mode,
+                "base_version": p["version"],
+                "reason": reason_text,
+            }
+
+    def confirm_project_mode_change(self, project_id, request_id, target_mode, base_version, decision="switch"):
+        require(isinstance(request_id, str) and request_id.strip(), "INVALID_INPUT", "Mode change request_id is required.")
+        require(target_mode in ("interactive", "automatic"), "INVALID_INPUT", "Valid review mode required.")
+        require(decision in ("switch", "keep"), "INVALID_INPUT", "Decision must be 'switch' or 'keep'.")
+        with self.transaction() as db:
+            req = db.execute("SELECT * FROM mode_change_requests WHERE id=?", (request_id,)).fetchone()
+            require(req is not None, "NOT_FOUND", "Mode change request not found.")
+            require(req["project_id"] == project_id, "INVALID_INPUT", "Mode change request does not belong to this project.")
+            require(req["target_mode"] == target_mode, "INVALID_INPUT", "Target mode does not match the confirmation card.")
+            require(req["base_version"] == base_version, "REVISION_CONFLICT", "Mode change card version mismatch.")
+            require(req["state"] == "pending", "REQUEST_ALREADY_USED", "This mode change card has already been used or expired.")
+            p = self._project(db, project_id)
+            require(p["control"] != "cancelled", "PROJECT_STOPPED", "Cancelled projects cannot change mode.")
+            require(p["version"] == base_version, "REVISION_CONFLICT", "Project settings changed; reopen the mode switch card.")
+            require(p["mode"] == req["from_mode"], "REVISION_CONFLICT", "Project mode has already changed.")
+            ts = now()
+            if decision == "keep":
+                db.execute("UPDATE mode_change_requests SET state='kept',consumed_at=? WHERE id=?", (ts, request_id))
+                db.execute(
+                    "UPDATE mode_change_requests SET state='superseded',consumed_at=? WHERE project_id=? AND state='pending' AND id!=?",
+                    (ts, project_id, request_id),
+                )
+                self._event(db, project_id, "project_mode_kept", {
+                    "request_id": request_id,
+                    "mode": p["mode"],
+                    "rejected_target_mode": target_mode,
+                    "version": p["version"],
+                })
+                final_mode = p["mode"]
+                final_version = p["version"]
+            else:
+                final_version = p["version"] + 1
+                final_mode = target_mode
+                db.execute("UPDATE projects SET mode=?,version=? WHERE id=?", (target_mode, final_version, project_id))
+                db.execute("UPDATE mode_change_requests SET state='confirmed',consumed_at=? WHERE id=?", (ts, request_id))
+                db.execute(
+                    "UPDATE mode_change_requests SET state='superseded',consumed_at=? WHERE project_id=? AND state='pending' AND id!=?",
+                    (ts, project_id, request_id),
+                )
+                self._event(db, project_id, "project_mode_changed", {
+                    "request_id": request_id,
+                    "from_mode": p["mode"],
+                    "to_mode": target_mode,
+                    "version": final_version,
+                })
+        return {
+            "project_id": project_id,
+            "decision": decision,
+            "mode": final_mode,
+            "previous_mode": req["from_mode"],
+            "version": final_version,
+            "request_id": request_id,
+            "next": self.next_action(project_id),
+        }
 
     def update_project(self, project_id, base_version, brief, mode):
         require(isinstance(brief, str) and brief.strip() and mode in ("interactive", "automatic"), "INVALID_INPUT", "Valid brief and review mode required.")
         with self.transaction() as db:
             p = self._project(db, project_id)
             require(p["version"] == base_version, "REVISION_CONFLICT", "Project settings changed; reload.")
+            require(
+                mode == p["mode"],
+                "MODE_CHANGE_REQUIRES_CONFIRMATION",
+                "Project review mode cannot be changed directly via update_project. Open the project mode switch card so the user can confirm.",
+            )
             changed = brief != p["brief"]
-            db.execute("UPDATE projects SET brief=?,mode=?,version=? WHERE id=?", (brief, mode, p["version"] + 1, project_id))
+            db.execute("UPDATE projects SET brief=?,version=? WHERE id=?", (brief, p["version"] + 1, project_id))
             if changed:
                 db.execute("UPDATE attempts SET state='superseded' WHERE project_id=? AND state='running'", (project_id,))
                 db.execute("UPDATE stages SET state=CASE WHEN ordinal=0 THEN 'ready' ELSE 'locked' END,accepted_revision=NULL,execution_id=NULL WHERE project_id=?", (project_id,))
-            self._event(db, project_id, "project_updated", {"brief_changed": changed, "mode": mode})
+            self._event(db, project_id, "project_updated", {"brief_changed": changed, "mode": p["mode"]})
         return self.next_action(project_id)
 
     def events(self, project_id, after=0):

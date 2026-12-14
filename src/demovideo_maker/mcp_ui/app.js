@@ -157,8 +157,18 @@ function updateDisplayModeButton(){
   btn.hidden=displayMode==="fullscreen"||viewKind!=="workbench";
 }
 
+function modeDisplayLabel(mode){
+  return mode==="automatic"?"一键成片":"逐步骤审阅";
+}
+
 function collapsedSummaryText(){
   if(viewKind==="choose_mode"){
+    if(chooseModeData?.scope==="project"){
+      if(chooseModeData.decision==="switched")return "项目模式 · 已切换为"+modeDisplayLabel(chooseModeData.target_mode);
+      if(chooseModeData.decision==="kept")return "项目模式 · 保持"+modeDisplayLabel(chooseModeData.current_mode);
+      if(chooseModeData.stale)return "项目模式 · "+modeDisplayLabel(chooseModeData.liveMode||chooseModeData.current_mode);
+      return "确认切换当前项目模式";
+    }
     const mode=chooseModeData?.chosenMode||chooseModeData?.preferences?.default_mode;
     if(mode==="interactive")return "制作方式 · 逐步骤审阅";
     if(mode==="automatic")return "制作方式 · 一键成片";
@@ -182,6 +192,9 @@ function collapsedSummaryText(){
 function shouldAutoCollapseInline(){
   if(displayMode!=="inline")return false;
   if(viewKind==="choose_mode"){
+    if(chooseModeData?.scope==="project"){
+      return Boolean(chooseModeData.decision||chooseModeData.stale);
+    }
     const liveMode=chooseModeData?.chosenMode||chooseModeData?.preferences?.default_mode||null;
     return Boolean(liveMode||(initialSnapshot?.kind==="choose_mode"&&liveMode!==initialSnapshot.default_mode));
   }
@@ -1148,9 +1161,130 @@ async function selectReviewMode(mode){
   }
 }
 
+async function confirmProjectModeSwitch(){
+  const data=chooseModeData;
+  if(busy||!data||data.scope!=="project"||data.decision||data.stale)return;
+  busy=true;
+  buildChooseModeCard();
+  try{
+    const res=await callTool("dvm_confirm_project_mode_change",{
+      project_id:data.project_id,
+      request_id:data.request_id,
+      target_mode:data.target_mode,
+      base_version:data.base_version,
+    });
+    chooseModeData={
+      ...data,
+      decision:"switched",
+      liveMode:res?.mode||data.target_mode,
+      liveVersion:res?.version,
+    };
+    const msg=res?.continuation_message||`已确认将当前项目（${data.project_id}）切换为「${modeDisplayLabel(data.target_mode)}」模式（仅影响本项目，全局偏好不变），请继续。`;
+    const sent=await sendHostMessage(msg);
+    busy=false;
+    buildChooseModeCard();
+    if(sent&&displayMode==="inline"){
+      collapsed=true;
+      applyCollapsed();
+      notify("已切换当前项目模式（全局偏好不变），正在继续…");
+    }else if(!sent){
+      collapseUserOverridden=true;
+      notify("已切换当前项目模式（全局偏好不变），但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复继续。","warn");
+    }
+  }catch(e){
+    busy=false;
+    if(/already been used|expired|changed|version mismatch/i.test(e.message||"")){
+      chooseModeData={...(chooseModeData||{}),stale:true};
+    }
+    buildChooseModeCard();
+    notify(e.message,true);
+  }
+}
+
+async function keepProjectMode(){
+  const data=chooseModeData;
+  if(busy||!data||data.scope!=="project"||data.decision||data.stale)return;
+  busy=true;
+  buildChooseModeCard();
+  try{
+    const res=await callTool("dvm_confirm_project_mode_change",{
+      project_id:data.project_id,
+      request_id:data.request_id,
+      target_mode:data.target_mode,
+      base_version:data.base_version,
+      decision:"keep",
+    });
+    chooseModeData={
+      ...data,
+      decision:"kept",
+      liveMode:res?.mode||data.current_mode,
+      liveVersion:res?.version,
+    };
+    const msg=res?.continuation_message||`已确认保持当前项目（${data.project_id}）的「${modeDisplayLabel(data.current_mode)}」模式（全局偏好不变），请继续。`;
+    const sent=await sendHostMessage(msg);
+    busy=false;
+    buildChooseModeCard();
+    if(sent&&displayMode==="inline"){
+      collapsed=true;
+      applyCollapsed();
+      notify("已保持当前项目模式，正在继续…");
+    }else if(!sent){
+      collapseUserOverridden=true;
+      notify("已保持当前项目模式，但未自动通知 Agent（你取消了发送或当前宿主不支持），请在对话中回复继续。","warn");
+    }
+  }catch(e){
+    busy=false;
+    if(/already been used|expired|changed|version mismatch/i.test(e.message||"")){
+      chooseModeData={...(chooseModeData||{}),stale:true};
+    }
+    buildChooseModeCard();
+    notify(e.message,true);
+  }
+}
+
 function buildChooseModeCard(){
   const app=$("#app");app.replaceChildren();
   const data=chooseModeData||{};
+  if(data.scope==="project"){
+    const card=node("section","inline-card choose-mode-card project-mode-card");
+    const head=node("div","inline-card-head");
+    head.append(node("h2","","确认切换当前项目制作方式"));
+    const projLabel=data.project_name||data.project_id||"当前项目";
+    const reasonSuffix=data.reason?` · ${data.reason}`:"";
+    head.append(node("p","inline-card-sub",`项目：${projLabel}（当前：${modeDisplayLabel(data.current_mode)}）· 仅修改当前项目模式，不更改全局默认偏好${reasonSuffix}`));
+    card.append(head);
+
+    const locked=busy||Boolean(data.decision)||Boolean(data.stale);
+    const grid=node("div","choice-grid");
+    const targetDesc=data.target_mode==="automatic"
+      ?"仅对当前项目生效：后续阶段自动完成分析、大纲、录屏配音与合成（已有待审阶段仍需你确认）"
+      :"仅对当前项目生效：产品分析、故事大纲、分镜与素材每一步先由你把关再继续";
+    const switchBtn=button("",()=>confirmProjectModeSwitch(),"choice-card"+(data.decision==="switched"?" chosen":""));
+    switchBtn.id="confirm-project-mode-switch";
+    switchBtn.disabled=locked;
+    switchBtn.setAttribute("aria-pressed",data.decision==="switched"?"true":"false");
+    switchBtn.append(
+      node("span","choice-title",`切换到「${modeDisplayLabel(data.target_mode)}」`),
+      node("span","choice-desc",targetDesc)
+    );
+    const keepBtn=button("",()=>keepProjectMode(),"choice-card"+(data.decision==="kept"?" chosen":""));
+    keepBtn.id="keep-project-mode";
+    keepBtn.disabled=locked;
+    keepBtn.setAttribute("aria-pressed",data.decision==="kept"?"true":"false");
+    keepBtn.append(
+      node("span","choice-title",`保持「${modeDisplayLabel(data.current_mode)}」`),
+      node("span","choice-desc","不修改当前项目模式，继续按当前方式执行")
+    );
+    grid.append(switchBtn,keepBtn);
+    card.append(grid);
+    if(data.stale){
+      card.append(node("p","muted","项目设置已变化或此确认卡已过期，如需切换请重新发起。"));
+    }
+    app.append(card);
+    applyCollapsed();
+    scheduleSizeReport();
+    return;
+  }
   const ctx=data.context||{};
   const activeMode=data.chosenMode||data.preferences?.default_mode||null;
   const card=node("section","inline-card choose-mode-card");
@@ -1271,6 +1405,29 @@ function buildLoginGateCard(){
 
 async function refreshChooseModePreferences(){
   if(!initialized||viewKind!=="choose_mode")return;
+  if(chooseModeData?.scope==="project"){
+    if(!chooseModeData.project_id)return;
+    try{
+      const res=await callTool("dvm_get_project",{project_id:chooseModeData.project_id});
+      const live=res?.project;
+      if(!live||viewKind!=="choose_mode"||chooseModeData?.scope!=="project")return;
+      const pending=live.pending_mode_change;
+      const stillPending=Boolean(pending&&pending.request_id===chooseModeData.request_id);
+      const versionMoved=typeof live.version==="number"&&live.version!==chooseModeData.base_version;
+      const modeMoved=live.mode&&live.mode!==chooseModeData.current_mode;
+      chooseModeData={
+        ...chooseModeData,
+        liveMode:live.mode,
+        liveVersion:live.version,
+        stale:Boolean(!stillPending||versionMoved||modeMoved),
+      };
+      if(!collapseUserOverridden&&displayMode==="inline"){
+        collapsed=shouldAutoCollapseInline();
+      }
+      buildChooseModeCard();
+    }catch{}
+    return;
+  }
   try{
     const res=await callTool("dvm_set_preferences",{});
     const prefs=res?.preferences;
@@ -1296,15 +1453,41 @@ function applyInitialPayload(payload){
   if(payload.view_kind==="choose_mode"){
     viewKind="choose_mode";
     applyViewKind();
-    project=null;projectId=null;
-    if(!initialSnapshot){
-      initialSnapshot={kind:"choose_mode",default_mode:payload.preferences?.default_mode||null};
+    project=null;
+    if(payload.scope==="project"){
+      projectId=payload.project_id||null;
+      if(!initialSnapshot){
+        initialSnapshot={
+          kind:"choose_mode",
+          scope:"project",
+          current_mode:payload.current_mode||null,
+          base_version:payload.base_version??null,
+        };
+      }
+      chooseModeData={
+        scope:"project",
+        project_id:payload.project_id||null,
+        project_name:payload.project_name||"",
+        current_mode:payload.current_mode||"interactive",
+        target_mode:payload.target_mode||"automatic",
+        base_version:payload.base_version,
+        request_id:payload.request_id||"",
+        reason:payload.reason||"",
+        decision:null,
+        stale:false,
+      };
+    }else{
+      projectId=null;
+      if(!initialSnapshot){
+        initialSnapshot={kind:"choose_mode",default_mode:payload.preferences?.default_mode||null};
+      }
+      chooseModeData={
+        scope:"global",
+        preferences:payload.preferences||{},
+        context:payload.context||{},
+        chosenMode:payload.preferences?.default_mode||null,
+      };
     }
-    chooseModeData={
-      preferences:payload.preferences||{},
-      context:payload.context||{},
-      chosenMode:payload.preferences?.default_mode||null,
-    };
     buildChooseModeCard();
     if(!collapseUserOverridden&&displayMode==="inline"){
       collapsed=shouldAutoCollapseInline();
@@ -1480,7 +1663,7 @@ window.addEventListener("message",event=>{
     if(args.stage&&!initialRequestedStage)initialRequestedStage=args.stage;
     if(args.project_id&&!projectId)projectId=args.project_id;
     if(args.stage&&(displayMode==="inline"||!selected)){selected=groupOf(args.stage);following=false;}
-    if(args.project_id&&!project&&initialized)refresh(true).catch(()=>{});
+    if(args.project_id&&!args.target_mode&&!project&&initialized)refresh(true).catch(()=>{});
   }else if(msg.method==="ui/notifications/host-context-changed"){
     const ctx=msg.params||{};
     if(ctx.theme){hostTheme=ctx.theme;applyTheme();}

@@ -94,6 +94,11 @@ class MCPAppsProtocolTests(unittest.TestCase):
         self.assertIn("dvm_choose_review_mode", tools)
         self.assertEqual(tools["dvm_choose_review_mode"]["_meta"]["ui"]["resourceUri"], UI_RESOURCE_URI)
         self.assertEqual(tools["dvm_choose_review_mode"]["_meta"]["ui/resourceUri"], UI_RESOURCE_URI)
+        self.assertIn("dvm_confirm_project_mode_change", tools)
+        self.assertEqual(
+            tools["dvm_confirm_project_mode_change"]["_meta"]["ui"],
+            {"resourceUri": UI_RESOURCE_URI, "visibility": ["app"]},
+        )
         self.assertIn("dvm_set_preferences", tools)
         self.assertNotIn("_meta", tools["dvm_set_preferences"])
         self.assertIn("dvm_open_login_gate", tools)
@@ -629,6 +634,214 @@ class MCPAppsProtocolTests(unittest.TestCase):
         self.assertEqual(login_sc["browser"], "msedge")
         self.assertEqual(login_sc["reason"], "检测到企业 SSO 登录页")
 
+    def test_project_scoped_mode_switch_card_and_app_only_confirmation(self):
+        from demovideo_maker.preferences import get_preferences, update_preferences
+
+        # Global preference starts as interactive
+        update_preferences(self.core, default_mode="interactive")
+        pid = self.core.create("ScopedApp", "Initial brief")["project_id"]
+        self.assertEqual(self.core.project(pid)["mode"], "interactive")
+
+        # Direct dvm_update_settings mode change is rejected, while same-mode brief update succeeds
+        blocked = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 74,
+            "method": "tools/call",
+            "params": {
+                "name": "dvm_update_settings",
+                "arguments": {
+                    "project_id": pid,
+                    "base_version": 1,
+                    "brief": "Initial brief",
+                    "mode": "automatic",
+                },
+            },
+        })["result"]
+        self.assertTrue(blocked["isError"])
+        self.assertIn("MODE_CHANGE_REQUIRES_CONFIRMATION", blocked["content"][0]["text"])
+
+        same_mode = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 75,
+            "method": "tools/call",
+            "params": {
+                "name": "dvm_update_settings",
+                "arguments": {
+                    "project_id": pid,
+                    "base_version": 1,
+                    "brief": "Refined brief",
+                    "mode": "interactive",
+                },
+            },
+        })["result"]
+        self.assertFalse(same_mode["isError"])
+        self.assertEqual(self.core.project(pid)["version"], 2)
+
+        # Put product_analysis into awaiting_review so we verify mode switch never auto-confirms it
+        task = self.core.claim(pid, "product_analysis")
+        self.core.submit(task["execution_id"], ANALYSIS)
+        self.assertEqual(self.core.next_action(pid)["next_action"], "review")
+
+        # Open project-scoped mode switch card
+        card_res = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 76,
+            "method": "tools/call",
+            "params": {
+                "name": "dvm_choose_review_mode",
+                "arguments": {
+                    "project_id": pid,
+                    "target_mode": "automatic",
+                    "reason": "用户本次希望直接一键成片",
+                },
+            },
+        })["result"]
+        self.assertFalse(card_res["isError"])
+        card_sc = card_res["structuredContent"]
+        self.assertEqual(card_sc["view_kind"], "choose_mode")
+        self.assertEqual(card_sc["scope"], "project")
+        self.assertFalse(card_sc["auto_fullscreen"])
+        self.assertEqual(card_sc["project_id"], pid)
+        self.assertEqual(card_sc["current_mode"], "interactive")
+        self.assertEqual(card_sc["target_mode"], "automatic")
+        self.assertEqual(card_sc["base_version"], 2)
+        self.assertTrue(card_sc["request_id"].startswith("mcr_"))
+
+        # Wrong mode or stale version is rejected
+        wrong_mode = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "dvm_confirm_project_mode_change",
+                "arguments": {
+                    "project_id": pid,
+                    "request_id": card_sc["request_id"],
+                    "target_mode": "interactive",
+                    "base_version": 2,
+                },
+            },
+        })["result"]
+        self.assertTrue(wrong_mode["isError"])
+
+        # Confirm via app-only tool: updates only this project, leaves global preference untouched & keeps awaiting_review
+        confirm_res = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 78,
+            "method": "tools/call",
+            "params": {
+                "name": "dvm_confirm_project_mode_change",
+                "arguments": {
+                    "project_id": pid,
+                    "request_id": card_sc["request_id"],
+                    "target_mode": "automatic",
+                    "base_version": 2,
+                },
+            },
+        })["result"]
+        self.assertFalse(confirm_res["isError"])
+        confirm_sc = confirm_res["structuredContent"]
+        self.assertEqual(confirm_sc["mode"], "automatic")
+        self.assertEqual(confirm_sc["version"], 3)
+        self.assertIn("全局偏好不变", confirm_sc["continuation_message"])
+        self.assertIn("待审", confirm_sc["continuation_message"])
+        self.assertEqual(self.core.project(pid)["mode"], "automatic")
+        self.assertEqual(get_preferences(self.core)["default_mode"], "interactive")
+        self.assertEqual(self.core.next_action(pid)["next_action"], "review")
+
+        # Replay of consumed request fails
+        replay = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 79,
+            "method": "tools/call",
+            "params": {
+                "name": "dvm_confirm_project_mode_change",
+                "arguments": {
+                    "project_id": pid,
+                    "request_id": card_sc["request_id"],
+                    "target_mode": "automatic",
+                    "base_version": 2,
+                },
+            },
+        })["result"]
+        self.assertTrue(replay["isError"])
+        self.assertIn("REQUEST_ALREADY_USED", replay["content"][0]["text"])
+
+        # Rendered HTML contains project-scoped mode switch card and app-only confirmation call
+        html = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 791,
+            "method": "resources/read",
+            "params": {"uri": UI_RESOURCE_URI},
+        })["result"]["contents"][0]["text"]
+        self.assertIn("dvm_confirm_project_mode_change", html)
+        self.assertIn("confirmProjectModeSwitch", html)
+        self.assertIn("keepProjectMode", html)
+        self.assertIn("project-mode-card", html)
+        self.assertIn("pending_mode_change", html)
+
+        # Automatic -> interactive scenario: pending card blocks execution, keep consumes request on server
+        update_preferences(self.core, default_mode="automatic")
+        auto_pid = self.core.create("AutoScoped", "Demo", mode="automatic")["project_id"]
+        self.assertEqual(self.core.project(auto_pid)["mode"], "automatic")
+        auto_card = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 80,
+            "method": "tools/call",
+            "params": {
+                "name": "dvm_choose_review_mode",
+                "arguments": {
+                    "project_id": auto_pid,
+                    "target_mode": "interactive",
+                    "reason": "用户希望本次逐步审阅",
+                },
+            },
+        })["result"]["structuredContent"]
+        self.assertEqual(self.core.next_action(auto_pid)["next_action"], "confirm_mode_change")
+
+        # Keep consumes pending request without changing project mode or global preferences
+        keep_res = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 81,
+            "method": "tools/call",
+            "params": {
+                "name": "dvm_confirm_project_mode_change",
+                "arguments": {
+                    "project_id": auto_pid,
+                    "request_id": auto_card["request_id"],
+                    "target_mode": "interactive",
+                    "base_version": auto_card["base_version"],
+                    "decision": "keep",
+                },
+            },
+        })["result"]
+        self.assertFalse(keep_res["isError"])
+        self.assertEqual(keep_res["structuredContent"]["decision"], "keep")
+        self.assertEqual(keep_res["structuredContent"]["mode"], "automatic")
+        self.assertEqual(self.core.project(auto_pid)["mode"], "automatic")
+        self.assertEqual(get_preferences(self.core)["default_mode"], "automatic")
+        self.assertIsNone(self.core.project(auto_pid)["pending_mode_change"])
+        self.assertEqual(self.core.next_action(auto_pid)["next_action"], "execute")
+
+        # Replaying the kept card to switch fails
+        replay_after_keep = self.server.handle_request({
+            "jsonrpc": "2.0",
+            "id": 82,
+            "method": "tools/call",
+            "params": {
+                "name": "dvm_confirm_project_mode_change",
+                "arguments": {
+                    "project_id": auto_pid,
+                    "request_id": auto_card["request_id"],
+                    "target_mode": "interactive",
+                    "base_version": auto_card["base_version"],
+                    "decision": "switch",
+                },
+            },
+        })["result"]
+        self.assertTrue(replay_after_keep["isError"])
+        self.assertIn("REQUEST_ALREADY_USED", replay_after_keep["content"][0]["text"])
+
         # 4. Rendered MCP UI HTML/JS/CSS contains both inline cards and display-mode hiding rules
         html = self.server.handle_request({
             "jsonrpc": "2.0",
@@ -963,7 +1176,7 @@ class MediaStreamBridgeTests(unittest.TestCase):
         self.assertIn('if(displayMode==="inline"){\n    if(initialRequestedStage)selected=groupOf(initialRequestedStage);\n    else if(!selected)selected=activeGroup(next);', html)
         self.assertIn(r'const m=payload.text.match(/\b(p_[a-f0-9]{8,})\b/);', html)
         self.assertIn('if(projectId){\n      if(!project&&initialized)refresh(true).catch(()=>{});\n    }else{\n      buildProjectList();\n    }', html)
-        self.assertIn('if(args.project_id&&!project&&initialized)refresh(true).catch(()=>{});', html)
+        self.assertIn('if(args.project_id&&!args.target_mode&&!project&&initialized)refresh(true).catch(()=>{});', html)
         self.assertIn("return parseToolResult(parsed,depth+1)", html)
         self.assertIn('const isShotOnlyInline=displayMode==="inline"&&initialRequestedStage==="shot_script";', html)
         self.assertIn('const targetStageId=initialRequestedStage||(initialSnapshot?.kind==="workbench"?initialSnapshot.stageId:null)||selected;', html)

@@ -20,15 +20,17 @@ edits in chat. Do not start a second production agent or maintain another workfl
   only needed capabilities using `demovideo install --capability capture --capability media --capability tts`.
 - If the command is unavailable, install this package into a user-controlled
   Python 3.11+ environment. Do not invent a remote service or require MCP.
-- Before creating a project, if the user did not explicitly specify a review policy,
-  check `demovideo preferences show`. If `default_mode` is `null` (first-time use),
-  ask the user whether they prefer step-by-step review (`interactive`) or one-click
-  generation (`automatic`), and save it with
+- Before creating a project, check `demovideo preferences show`. If `default_mode` is
+  `null` (first-time use), ask the user whether they prefer step-by-step review
+  (`interactive`) or one-click generation (`automatic`), and save it with
   `demovideo preferences set --default-mode <interactive|automatic>`. On subsequent
   projects, omit `--mode` so `demovideo project create` automatically reuses the saved
-  preference (pass `--mode` explicitly only when the user overrides it for that project).
-  If the user asks to change their default review policy or default workbench display
-  mode (`fullscreen` / `inline`), update it via `demovideo preferences set`.
+  preference. Never treat host/agent `autopilot` mode (or automated continuation turns)
+  as a signal to switch DemoVideoMaker's review mode. Respect an existing project's
+  current mode; `demovideo project update` only updates the brief in the same mode and
+  rejects direct mode changes (`MODE_CHANGE_REQUIRES_CONFIRMATION`). If the user
+  explicitly asks to change their global default review policy or default workbench
+  display mode (`fullscreen` / `inline`), update it via `demovideo preferences set`.
 - Create with `demovideo project create --name ... --brief ... --source ...`.
   If the user provides a product Web URL, set that URL as source so the browser
   access gate is persisted; do not hide it only in the brief or replace it with the CLI repo.

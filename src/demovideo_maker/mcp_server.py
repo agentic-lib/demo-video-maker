@@ -210,7 +210,11 @@ def _tool_definitions():
         },
         {
             "name": "dvm_update_settings",
-            "description": "Update project brief and review mode (interactive or automatic).",
+            "description": (
+                "Update project brief (same review mode only). Changing a project's review mode "
+                "directly is rejected; use dvm_choose_review_mode with project_id and target_mode "
+                "so the user confirms via the inline card."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -251,12 +255,18 @@ def _tool_definitions():
         {
             "name": "dvm_choose_review_mode",
             "description": (
-                "Open a lightweight inline MCP Apps card asking the user to choose their default "
-                "DemoVideoMaker workflow mode (interactive step-by-step review vs automatic one-click video)."
+                "Open a lightweight inline MCP Apps card. Without project_id: asks the user to choose "
+                "their global default workflow mode (interactive vs automatic) on first-time use. "
+                "With project_id and target_mode: opens a project-scoped confirmation card to switch "
+                "ONLY that project's mode (leaving global preferences unchanged) when the user explicitly "
+                "requested a mode different from their saved preference or current project mode."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "project_id": {"type": "string", "description": "Optional project ID to request a project-scoped mode switch (does not modify global preferences)."},
+                    "target_mode": {"type": "string", "enum": ["interactive", "automatic"], "description": "Target mode for the project-scoped switch card (required when project_id is provided)."},
+                    "reason": {"type": "string", "description": "Optional concise explanation of why switching this project's mode is being proposed."},
                     "project_name": {"type": "string", "description": "Optional project or product name for context."},
                     "source": {"type": "string", "description": "Optional product URL or path for context."},
                     "brief": {"type": "string", "description": "Optional brief summary for context."},
@@ -265,6 +275,32 @@ def _tool_definitions():
             },
             "_meta": {
                 "ui": {"resourceUri": UI_RESOURCE_URI},
+                "ui/resourceUri": UI_RESOURCE_URI,
+            },
+        },
+        {
+            "name": "dvm_confirm_project_mode_change",
+            "description": (
+                "App-only confirmation tool invoked when the user clicks Switch or Keep on the inline project "
+                "mode confirmation card. Consumes the single-use request; switching changes ONLY the specified "
+                "project's mode (never global preferences) and validates project_id, request_id, target_mode, and base_version."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string"},
+                    "request_id": {"type": "string"},
+                    "target_mode": {"type": "string", "enum": ["interactive", "automatic"]},
+                    "base_version": {"type": "integer"},
+                    "decision": {"type": "string", "enum": ["switch", "keep"], "default": "switch"},
+                },
+                "required": ["project_id", "request_id", "target_mode", "base_version"],
+            },
+            "_meta": {
+                "ui": {
+                    "resourceUri": UI_RESOURCE_URI,
+                    "visibility": ["app"],
+                },
                 "ui/resourceUri": UI_RESOURCE_URI,
             },
         },
@@ -701,9 +737,30 @@ class MCPServer:
         if name == "dvm_choose_review_mode":
             theme = args.get("theme") or "auto"
             require(theme in ("auto", "light", "dark"), "INVALID_INPUT", "Unknown theme.")
+            project_id = args.get("project_id")
+            if project_id:
+                target_mode = args.get("target_mode")
+                require(target_mode in ("interactive", "automatic"), "INVALID_INPUT",
+                        "target_mode ('interactive' or 'automatic') is required when project_id is provided.")
+                req = self.core.request_project_mode_change(project_id, target_mode, reason=args.get("reason") or "")
+                payload = {
+                    "view_kind": "choose_mode",
+                    "scope": "project",
+                    "project_id": req["project_id"],
+                    "project_name": req["project_name"],
+                    "current_mode": req["from_mode"],
+                    "target_mode": req["target_mode"],
+                    "base_version": req["base_version"],
+                    "request_id": req["request_id"],
+                    "reason": req["reason"],
+                    "theme": theme,
+                    "auto_fullscreen": False,
+                }
+                return self._tool_ok(payload, f"Opened project mode switch confirmation card for {req['project_id']}.")
             prefs = get_preferences(self.core)
             payload = {
                 "view_kind": "choose_mode",
+                "scope": "global",
                 "preferences": prefs,
                 "context": {
                     "project_name": args.get("project_name") or "",
@@ -714,6 +771,46 @@ class MCPServer:
                 "auto_fullscreen": False,
             }
             return self._tool_ok(payload, "Opened review mode selection card.")
+
+        if name == "dvm_confirm_project_mode_change":
+            decision = args.get("decision", "switch")
+            result = self.core.confirm_project_mode_change(
+                args["project_id"],
+                args["request_id"],
+                args["target_mode"],
+                int(args["base_version"]),
+                decision=decision,
+            )
+            mode_label = "一键成片" if result["mode"] == "automatic" else "逐步骤审阅"
+            if decision == "keep":
+                if result["next"].get("next_action") == "review":
+                    continuation_message = (
+                        f"已确认保持当前项目（{result['project_id']}）的「{mode_label}」模式"
+                        "（全局偏好不变；当前已有待审阶段仍需你确认）。"
+                    )
+                else:
+                    continuation_message = (
+                        f"已确认保持当前项目（{result['project_id']}）的「{mode_label}」模式"
+                        "（全局偏好不变），请继续。"
+                    )
+                return self._tool_ok(
+                    {**result, "continuation_message": continuation_message},
+                    f"Kept project {result['project_id']} mode as {result['mode']}.",
+                )
+            if result["next"].get("next_action") == "review":
+                continuation_message = (
+                    f"已确认将当前项目（{result['project_id']}）切换为「{mode_label}」模式"
+                    "（仅影响本项目，全局偏好不变；当前已有待审阶段仍需你确认）。"
+                )
+            else:
+                continuation_message = (
+                    f"已确认将当前项目（{result['project_id']}）切换为「{mode_label}」模式"
+                    "（仅影响本项目，全局偏好不变），请继续。"
+                )
+            return self._tool_ok(
+                {**result, "continuation_message": continuation_message},
+                f"Switched project {result['project_id']} mode to {result['mode']}.",
+            )
 
         if name == "dvm_set_preferences":
             update_kwargs = {}

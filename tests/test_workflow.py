@@ -171,14 +171,111 @@ class WorkflowTests(unittest.TestCase):
         self.assertCode("PROJECT_STOPPED", self.core.submit, task["execution_id"], ANALYSIS)
         self.assertCode("PROJECT_STOPPED", self.core.control, self.pid, "resume")
 
+    def test_direct_update_project_blocks_mode_change_and_allows_same_mode_brief_update(self):
+        self.assertCode(
+            "MODE_CHANGE_REQUIRES_CONFIRMATION",
+            self.core.update_project,
+            self.pid,
+            1,
+            "Make a video",
+            "automatic",
+        )
+        self.core.update_project(self.pid, 1, "Updated brief", "interactive")
+        proj = self.core.project(self.pid)
+        self.assertEqual(proj["version"], 2)
+        self.assertEqual(proj["brief"], "Updated brief")
+        self.assertEqual(proj["mode"], "interactive")
+        self.assertCode("REVISION_CONFLICT", self.core.update_project, self.pid, 1, "Stale brief", "interactive")
+
     def test_mode_change_does_not_invalidate_pending_review(self):
         first = self.submit()["revision"]
-        self.core.update_project(self.pid, 1, "Make a video", "automatic")
+        req = self.core.request_project_mode_change(self.pid, "automatic", "User requested one-click")
+        self.assertEqual(req["from_mode"], "interactive")
+        self.assertEqual(req["target_mode"], "automatic")
+        self.assertEqual(req["base_version"], 1)
+        confirmed = self.core.confirm_project_mode_change(self.pid, req["request_id"], "automatic", 1)
+        self.assertEqual(confirmed["mode"], "automatic")
+        self.assertEqual(confirmed["version"], 2)
+        # Replaying the same request is rejected
+        self.assertCode(
+            "REQUEST_ALREADY_USED",
+            self.core.confirm_project_mode_change,
+            self.pid,
+            req["request_id"],
+            "automatic",
+            1,
+        )
+        # Existing awaiting_review stage is NOT auto-confirmed
         self.assertEqual(self.core.next_action(self.pid)["next_action"], "review")
         self.core.confirm(self.pid, "product_analysis", first)
         self.submit("story_design", STORY)
         self.assertEqual(self.core.next_action(self.pid)["stage"], "shot_script")
-        self.assertCode("REVISION_CONFLICT", self.core.update_project, self.pid, 1, "Make a video", "interactive")
+        # Bidirectional switch back to interactive also requires fresh request bound to current version
+        req_back = self.core.request_project_mode_change(self.pid, "interactive", "Switch back to review")
+        self.assertCode(
+            "REVISION_CONFLICT",
+            self.core.confirm_project_mode_change,
+            self.pid,
+            req_back["request_id"],
+            "interactive",
+            1,
+        )
+        other = self.core.create("Other", "Other")["project_id"]
+        self.assertCode(
+            "INVALID_INPUT",
+            self.core.confirm_project_mode_change,
+            other,
+            req_back["request_id"],
+            "interactive",
+            2,
+        )
+        back = self.core.confirm_project_mode_change(self.pid, req_back["request_id"], "interactive", 2)
+        self.assertEqual(back["mode"], "interactive")
+        self.assertEqual(back["version"], 3)
+
+    def test_pending_mode_change_blocks_execution_and_keep_consumes_request(self):
+        # Original project created in automatic mode; user wants interactive step-by-step review
+        auto_pid = self.core.create("AutoApp", "Demo", mode="automatic")["project_id"]
+        req1 = self.core.request_project_mode_change(auto_pid, "interactive", "User wants step-by-step review")
+        # While pending, next_action is confirm_mode_change and claim is blocked (prevents autopilot auto-run)
+        nxt = self.core.next_action(auto_pid)
+        self.assertEqual(nxt["next_action"], "confirm_mode_change")
+        self.assertEqual(nxt["pending_mode_change"]["request_id"], req1["request_id"])
+        self.assertCode("MODE_CHANGE_PENDING", self.core.claim, auto_pid, "product_analysis")
+
+        # If the card was lost, re-requesting supersedes req1 and issues a fresh clickable card (no deadlock)
+        req2 = self.core.request_project_mode_change(auto_pid, "interactive", "Reopen mode card")
+        self.assertNotEqual(req2["request_id"], req1["request_id"])
+        self.assertEqual(self.core.project(auto_pid)["pending_mode_change"]["request_id"], req2["request_id"])
+        self.assertCode(
+            "REQUEST_ALREADY_USED",
+            self.core.confirm_project_mode_change,
+            auto_pid,
+            req1["request_id"],
+            "interactive",
+            1,
+        )
+
+        # Clicking "Keep current mode" consumes req2 on the server without changing mode or version
+        kept = self.core.confirm_project_mode_change(auto_pid, req2["request_id"], "interactive", 1, decision="keep")
+        self.assertEqual(kept["decision"], "keep")
+        self.assertEqual(kept["mode"], "automatic")
+        self.assertEqual(kept["version"], 1)
+        self.assertIsNone(self.core.project(auto_pid)["pending_mode_change"])
+        # Old card cannot switch on remount/replay
+        self.assertCode(
+            "REQUEST_ALREADY_USED",
+            self.core.confirm_project_mode_change,
+            auto_pid,
+            req2["request_id"],
+            "interactive",
+            1,
+            decision="switch",
+        )
+        # Execution is now unblocked
+        self.assertEqual(self.core.next_action(auto_pid)["next_action"], "execute")
+        claimed = self.core.claim(auto_pid, "product_analysis")
+        self.assertEqual(claimed["stage"], "product_analysis")
 
     def test_new_brief_invalidates_old_execution(self):
         task = self.core.claim(self.pid, "product_analysis")
@@ -195,7 +292,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertCode("INVALID_ARTIFACT", self.core.submit, task["execution_id"], STORY)
 
     def test_automatic_workflow_and_asset_integrity(self):
-        self.core.update_project(self.pid, 1, "Make a video", "automatic")
+        req = self.core.request_project_mode_change(self.pid, "automatic")
+        self.core.confirm_project_mode_change(self.pid, req["request_id"], "automatic", req["base_version"])
         for stage, content in [("product_analysis", ANALYSIS), ("story_design", STORY), ("shot_script", SHOTS)]:
             self.submit(stage, content)
         image = Path(self.temp.name) / "test.png"

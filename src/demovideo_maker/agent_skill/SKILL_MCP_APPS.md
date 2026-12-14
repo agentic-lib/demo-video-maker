@@ -36,18 +36,41 @@ another workflow.
   back seamlessly to other permitted channels.
   Missing optional tools are explicit capability gaps. With authorization install
   only needed capabilities using `demovideo install --capability capture --capability media --capability tts`.
-- Before creating a project, if the user did not explicitly specify a review policy,
-  check `demovideo preferences show`. If `default_mode` is `null` (first-time use),
-  call the lightweight MCP Apps tool `dvm_choose_review_mode` (passing optional
-  `project_name`, `source`, `brief`) to render an inline choice card（「逐步骤审阅」
-  vs「一键成片」）and end the turn without asking the user to type their choice in chat.
-  When the user clicks a choice, the card saves `default_mode` via `dvm_set_preferences`,
-  sends a concise continuation message, and auto-collapses. On subsequent projects,
-  omit `--mode` so `demovideo project create` automatically reuses the saved
-  preference (pass `--mode` explicitly only when the user overrides it for that project).
-  If the user asks to change their default review policy or default workbench display
-  mode (`fullscreen` / `inline`), update it via
-  `demovideo preferences set [--default-mode ...] [--display-mode ...]`.
+- Before creating a project, check `demovideo preferences show`.
+  - **First-time use (`default_mode` is `null`)**: call the lightweight MCP Apps tool
+    `dvm_choose_review_mode` (passing optional `project_name`, `source`, `brief`) to
+    render an inline choice card（「逐步骤审阅」vs「一键成片」）and end the turn without
+    asking the user to type their choice in chat. When the user clicks a choice, the card
+    saves `default_mode` via `dvm_set_preferences`, sends a concise continuation message,
+    and auto-collapses.
+  - **New projects after `default_mode` is set**: always create the project using the
+    saved preference by omitting `--mode` on `demovideo project create`.
+    - **Never treat host/agent `autopilot` mode (or automated/empty continuation turns) as
+      a signal to switch DemoVideoMaker's review mode**—`autopilot` is the agent's own
+      runtime setting, not a DemoVideoMaker mode preference.
+    - If the user's explicit request for this new project differs from their saved
+      `default_mode` preference (for example, saved preference is `interactive` but the
+      user explicitly asks for one-click video without step-by-step review, or vice versa),
+      create the project with the saved preference first, then call
+      `dvm_choose_review_mode` with `project_id`, `target_mode`, and `reason` to show the
+      project-scoped inline confirmation card, and **end the turn before executing stages**.
+      While this confirmation card is pending, `next_action` returns `confirm_mode_change`
+      and `stage claim` is blocked (`MODE_CHANGE_PENDING`), so automated continuations
+      cannot start executing stages before the user clicks Switch or Keep. Clicking Switch
+      updates **only that project's mode** (global `preferences` remain unchanged); clicking
+      Keep consumes the pending request without changing mode. If the card was lost or
+      closed before the user clicked, re-calling `dvm_choose_review_mode(project_id,
+      target_mode, reason)` supersedes the old request and shows a fresh card.
+  - **Existing projects**: respect the project's current `mode` and do not repeatedly
+    prompt to switch modes. Direct mode changes via `demovideo project update` or
+    `dvm_update_settings` are rejected (`MODE_CHANGE_REQUIRES_CONFIRMATION`); if the user
+    explicitly asks to switch an existing project's mode (`interactive` ↔ `automatic`),
+    call `dvm_choose_review_mode(project_id=..., target_mode=..., reason=...)` and wait
+    for the user to click the card. Switching a project's mode never auto-confirms stages
+    already in `awaiting_review`.
+  - Only when the user explicitly asks to change their **global** default review policy
+    or default workbench display mode (`fullscreen` / `inline`), update it via
+    `demovideo preferences set [--default-mode ...] [--display-mode ...]`.
 - Create with `demovideo project create --name ... --brief ... --source ...`.
   If the user provides a product Web URL, set that URL as source so the browser
   access gate is persisted; do not hide it only in the brief or replace it with the CLI repo.
